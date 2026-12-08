@@ -28,7 +28,7 @@ export const CODEX_GPT_61_CONTEXT_WINDOW = 500_000
  * GPT-6.2 的 Codex 上下文窗口。
  *
  * 同一代内两个型号的窗口不同（Astra 272K、Sol 500K），因此不能像 GPT-6.1 那样
- * 按代际统一；这两个数值取自 Pi 1.6.1 catalog 的 openai-codex 条目。
+ * 按代际统一；这两个数值取自 Pi 1.8.0 catalog 的 openai-codex 条目。
  */
 export const CODEX_GPT_62_ASTRA_CONTEXT_WINDOW = 272_000
 export const CODEX_GPT_62_SOL_CONTEXT_WINDOW = 500_000

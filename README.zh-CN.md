@@ -74,7 +74,7 @@ Linux 的安装步骤、安全边界与支持范围见 [Linux 说明](./docs/lin
 
 ## 从源码运行
 
-需要 [Bun](https://bun.sh)（不使用 npm / pnpm）。
+需要 [Bun](https://bun.sh) 与 Node.js 24+（打包与原生模块构建使用 Node；不使用 npm / pnpm）。
 
 ```bash
 bun install

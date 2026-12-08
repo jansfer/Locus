@@ -74,7 +74,7 @@ Linux installation steps, security boundaries, and supported scope are documente
 
 ## Run from source
 
-Requires [Bun](https://bun.sh) (npm / pnpm are not used).
+Requires [Bun](https://bun.sh) and Node.js 24+ for packaging and native module builds (npm / pnpm are not used).
 
 ```bash
 bun install

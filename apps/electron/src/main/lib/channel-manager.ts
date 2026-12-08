@@ -207,7 +207,7 @@ const PRESET_MODEL_CANDIDATE_UPDATES: readonly {
     },
   },
   {
-    // GPT-6.2 Astra / Sol 随 Pi 1.6.1 catalog 一起进入 Codex 渠道；
+    // GPT-6.2 Astra / Sol 随 Pi 1.8.0 catalog 一起进入 Codex 渠道；
     // 存量渠道同样补候选，避免升级后必须手动重新拉取模型列表。
     id: 'openai-codex-gpt-6-2-astra-sol-v1',
     candidates: {

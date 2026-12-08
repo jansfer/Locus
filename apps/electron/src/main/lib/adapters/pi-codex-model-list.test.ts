@@ -25,7 +25,7 @@ describe('ChatGPT (Codex) 模型列表', () => {
     expect(models.find((model) => model.id === 'gpt-6.1-terra')?.name).toBe('GPT-6.1 Terra')
   })
 
-  test('Given Pi 1.6.1 已收录 GPT-6.2 When 列出模型 Then Astra / Sol 都带本地显示名', async () => {
+  test('Given Pi 1.8.0 已收录 GPT-6.2 When 列出模型 Then Astra / Sol 都带本地显示名', async () => {
     const models = await registry.listCodexModels(fakeCredentials)
     expect(models.find((model) => model.id === 'gpt-6.2-astra')?.name).toBe('GPT-6.2 Astra')
     expect(models.find((model) => model.id === 'gpt-6.2-sol')?.name).toBe('GPT-6.2 Sol')
