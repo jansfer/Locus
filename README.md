@@ -45,6 +45,7 @@ Three foundational beliefs shape its design:
 - **Parallel exploration**: branch exploration from any turn and bring conclusions back to the main session
 - **Sub-sessions and the main session**: cleaner context boundaries than traditional SubAgents; parallelizable and support adversarial review
 - **Remote access**: WeChat, Feishu (Lark), DingTalk, and Slack
+- **Bots**: named personas with SOUL.md, avatar, and a dedicated hidden workspace, plus Home Chat / topic sessions, bot-owned schedules, and Feishu binding with whitelist and plan approval
 - **Interface language**: Simplified Chinese / English, following the system by default; switching applies instantly, and the Agent's default reply language follows the interface
 - **File preview and editing**: live Markdown editing, plus PDF / Word / Excel / PPT preview
 
