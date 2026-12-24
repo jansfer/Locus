@@ -265,7 +265,10 @@ function copyDefaultSkills(workspaceSlug: string, options: { throwOnError?: bool
   }
 }
 
-export async function createAgentWorkspace(input: string | CreateAgentWorkspaceInput): Promise<AgentWorkspace> {
+export async function createAgentWorkspace(
+  input: string | CreateAgentWorkspaceInput,
+  options?: { botId?: string; slugOverride?: string },
+): Promise<AgentWorkspace> {
   const { name, projectRootPath } = typeof input === 'string'
     ? { name: input, projectRootPath: undefined }
     : input
@@ -290,19 +293,25 @@ export async function createAgentWorkspace(input: string | CreateAgentWorkspaceI
   // 路径校验包含 await，必须在完成后才读取索引并进入无 await 的写入临界区。
   // 这样并发创建/重连不会用过期索引覆盖其他工作区变更。
   const index = readIndex()
-  const duplicate = index.workspaces.find((w) => w.name === name)
-  if (duplicate) {
-    throw new Error(`项目名称「${name}」已存在`)
+  if (!options?.botId) {
+    const duplicate = index.workspaces.find((w) => !w.botId && w.name === name)
+    if (duplicate) {
+      throw new Error(`项目名称「${name}」已存在`)
+    }
   }
 
   const existingSlugs = new Set(index.workspaces.map((w) => w.slug))
-  const slug = slugify(name, existingSlugs)
+  const slugOverride = options?.slugOverride
+  const slug = slugOverride && /^bot-[a-z0-9-]+$/.test(slugOverride) && !existingSlugs.has(slugOverride)
+    ? slugOverride
+    : slugify(name, existingSlugs)
   const now = Date.now()
   const workspace: AgentWorkspace = {
     id: randomUUID(),
     name,
     slug,
     projectRootPath: normalizedProjectRootPath,
+    ...(options?.botId ? { botId: options.botId } : {}),
     createdAt: now,
     updatedAt: now,
   }
@@ -349,7 +358,7 @@ export async function updateAgentWorkspace(
   if (updates.archived && existing.slug === 'default') throw new Error('默认项目不能归档')
   const name = updates.name === undefined ? existing.name : updates.name.trim()
   if (!name) throw new Error('项目名称不能为空')
-  const duplicate = index.workspaces.find((w) => w.id !== id && w.name === name)
+  const duplicate = index.workspaces.find((w) => w.id !== id && w.name === name && (!existing.botId ? !w.botId : true))
   if (duplicate) {
     throw new Error(`项目名称「${name}」已存在`)
   }
@@ -431,8 +440,22 @@ export async function restoreAgentWorkspaceProjectRoot(id: string): Promise<Agen
   return { ...latestWorkspace, projectRootStatus: 'available' }
 }
 
+/** 清除工作区的本地项目根绑定，回到 Locus 托管 workspace-files/ 目录。 */
+export async function clearAgentWorkspaceProjectRoot(id: string): Promise<AgentWorkspace> {
+  const index = readIndex()
+  const idx = index.workspaces.findIndex((w) => w.id === id)
+  if (idx === -1) throw new Error(`项目不存在: ${id}`)
+  const current = index.workspaces[idx]!
+  const updated: AgentWorkspace = { ...current, updatedAt: Date.now() }
+  delete updated.projectRootPath
+  index.workspaces[idx] = updated
+  writeIndex(index)
+  getWorkspaceFilesDir(current.slug)
+  return updated
+}
+
 /** 删除工作区索引条目及其本地目录 */
-export function deleteAgentWorkspace(id: string): void {
+export function deleteAgentWorkspace(id: string, options?: { allowBotWorkspace?: boolean }): void {
   const index = readIndex()
   const idx = index.workspaces.findIndex((w) => w.id === id)
 
@@ -441,6 +464,9 @@ export function deleteAgentWorkspace(id: string): void {
   }
 
   const target = index.workspaces[idx]!
+  if (target.botId && !options?.allowBotWorkspace) {
+    throw new Error('该目录是 Bot 专属工作区，请在 Bot 设置中删除 Bot 或解除绑定')
+  }
   if (target.slug === 'default') {
     throw new Error('默认项目不能删除')
   }

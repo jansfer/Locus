@@ -27,13 +27,39 @@ import type {
   FeishuUpdateBindingInput,
   FeishuBotConfig,
   AgentSessionMeta,
+  AskUserQuestion,
+  AskUserRequest,
+  ExitPlanModeRequest,
   SDKAssistantMessage,
   SDKUserMessage,
 } from '@proma/shared'
 import { FEISHU_IPC_CHANNELS, AGENT_IPC_CHANNELS } from '@proma/shared'
 import { getDecryptedBotAppSecret } from './feishu-config'
 import { agentEventBus, runAgentHeadless, stopAgent } from './agent-service'
-import { createAgentSession, listAgentSessions, getAgentSessionMeta } from './agent-session-manager'
+import {
+  createAgentSession,
+  listAgentSessions,
+  getAgentSessionMeta,
+  updateAgentSessionMeta,
+} from './agent-session-manager'
+import { botProfileManager } from './bot-service'
+import {
+  buildRejectionThrottleKey,
+  decideFeishuBotAdmission,
+  getFeishuSwitchableSessions,
+  isFeishuSessionAllowedForBot,
+  resolveBotFeishuSessionDefaults,
+  resolveFeishuSwitchModelId,
+  resolveFeishuSwitchTarget,
+  shouldBypassGroupMentionForBotInteraction,
+  shouldSendFeishuRejectionNotice,
+} from './feishu/bot-profile-routing'
+import {
+  BotTextInteractionTracker,
+  type PendingBotTextInteraction,
+} from './feishu/text-interaction'
+import { askUserService } from './agent-ask-user-service'
+import { exitPlanService } from './agent-exit-plan-service'
 import {
   listAgentWorkspacesByUpdatedAt,
   getAgentWorkspace,
@@ -206,6 +232,16 @@ class FeishuBridge {
   /** chatId 级处理锁（防止 bot 回复触发的事件重入） */
   private processingChats = new Set<string>()
   private static readonly DEDUP_MAX = 200
+  /** Bot 模式下的文本审批/问答追踪器（含 TTL 计时器） */
+  private readonly textInteractions = new BotTextInteractionTracker({
+    onTimeout: (entry) => {
+      this.cancelAndNotifyPendingEntry(entry, '飞书回复等待超过 15 分钟，已自动取消该交互', true)
+    },
+  })
+  /** 当前正在跑的飞书外部 run 的发起人 open_id（run 结束 finally 清理；只给这类 run 发飞书审批） */
+  private activeRunInitiatorBySession = new Map<string, string>()
+  /** 拒绝/等待提示节流（key → 上次发送时间戳） */
+  private lastRejectionNoticeAt = new Map<string, number>()
 
   /** EventBus 监听器取消函数 */
   private eventBusUnsubscribe: (() => void) | null = null
@@ -348,6 +384,9 @@ class FeishuBridge {
     this.lastUserMessageId.clear()
     this.groupInfoCache.clear()
     this.userNameCache.clear()
+    this.lastRejectionNoticeAt.clear()
+    this.activeRunInitiatorBySession.clear()
+    this.drainAndCancelAllTextInteractions()
     // 注意：lastInteractedUserOpenId 不在 stop 中清空——它代表"用户曾经与该 Bot 互动过"的事实，
     // 重启后仍需用来给桌面 Session 镜像建群。完整重置请删除 ~/.proma/feishu-metadata-{botId}.json。
     this.botOpenId = null
@@ -373,7 +412,12 @@ class FeishuBridge {
       const bindings = JSON.parse(raw) as FeishuChatBinding[]
       const appSettings = getSettings()
 
+      const boundBot = this.getBoundBotProfile()
       for (const b of bindings) {
+        // Bot 绑定模式下只恢复属于该 Bot 专属工作区的会话绑定，且不被全局默认渠道覆盖
+        if (this.botConfig.botProfileId && (!boundBot || b.workspaceId !== boundBot.homeWorkspaceId || b.source === 'session-mirror')) {
+          continue
+        }
         // 验证对应会话仍然存在
         const session = getAgentSessionMeta(b.sessionId)
         if (session) {
@@ -381,11 +425,11 @@ class FeishuBridge {
             b.archived = true
             b.archivedAt ??= session.updatedAt
           }
-          // 同步最新的渠道和模型设置（用户可能已更改）
-          if (appSettings.agentChannelId) {
+          // 同步最新的渠道和模型设置（用户可能已更改）；Bot 绑定会话保留 Bot 自身默认渠道
+          if (appSettings.agentChannelId && !this.botConfig.botProfileId) {
             b.channelId = appSettings.agentChannelId
           }
-          if (appSettings.agentModelId) {
+          if (appSettings.agentModelId && !this.botConfig.botProfileId) {
             b.modelId = appSettings.agentModelId
           }
           this.chatBindings.set(b.chatId, b)
@@ -408,7 +452,7 @@ class FeishuBridge {
     try {
       const bindings = Array.from(this.chatBindings.values())
       const bindingsPath = getFeishuBotBindingsPath(this.botConfig.id)
-      writeFileSync(bindingsPath, JSON.stringify(bindings, null, 2), 'utf-8')
+      writeJsonFileAtomic(bindingsPath, bindings)
     } catch (error) {
       console.error('[飞书 Bridge] 保存绑定失败:', redactSensitiveLogValue(error))
     }
@@ -753,9 +797,45 @@ class FeishuBridge {
     }
 
     const existingBinding = this.chatBindings.get(chatId)
+
+    // Locus Bot 绑定模式：每条入站消息（含已有绑定会话与非斜杠/斜杠命令）先过 Who can ask 白名单与暂停门禁
+    if (this.botConfig.botProfileId) {
+      const admission = decideFeishuBotAdmission({
+        feishuBotConfigId: this.botConfig.id,
+        boundBotProfileId: this.botConfig.botProfileId,
+        bot: this.getBoundBotProfile(),
+        senderOpenId: userId,
+      })
+      if (admission.action === 'reject') {
+        const notifyRejection = chatType === 'p2p' || Boolean(existingBinding)
+          || (this.botOpenId
+            ? Boolean(mentions?.some((m) => (typeof m.id === 'string' ? m.id : m.id?.open_id) === this.botOpenId))
+            : Boolean(mentions && mentions.length > 0))
+        await this.rejectBotInbound(chatId, userId, admission.reason, notifyRejection)
+        return
+      }
+    }
+
+    // Bot 模式下 pending 发起人回复与 /stop 等控制命令先绕过群 @ 门禁；若随后未被消费会再次复核群门禁
+    let quickText = ''
+    if (messageType === 'text') {
+      try {
+        quickText = (JSON.parse(message.content as string) as { text?: string }).text ?? ''
+      } catch {
+        quickText = ''
+      }
+    }
+    const bypassedGroupMention = shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: Boolean(this.botConfig.botProfileId),
+      chatType: chatType ?? '',
+      messageType,
+      quickText,
+      hasPendingForChat: this.textInteractions.hasForChat(chatId),
+    })
+
     const isSessionMirrorGroup = existingBinding?.source === 'session-mirror'
 
-    if (chatType === 'group') {
+    if (chatType === 'group' && !bypassedGroupMention) {
       const isMentioned = await this.isBotMentioned(mentions)
       const groupInfo = isSessionMirrorGroup || isMentioned ? null : await this.getGroupInfo(chatId)
       const access = resolveGroupMessageAccess({
@@ -931,6 +1011,29 @@ class FeishuBridge {
     if (this.processingChats.has(chatId)) return
     this.processingChats.add(chatId)
     try {
+      // Bot 模式：优先处理挂起的计划审批 / AskUser 文本回复（长连接卡片按钮不可用）
+      if (this.botConfig.botProfileId && await this.tryHandlePendingTextInteraction(msgCtx, text)) {
+        return
+      }
+
+      // 若此前因 pending 旁路了群 @ 门禁但文本未被消费（例如审批已在桌面端处理），回到普通消息前补做群门禁
+      if (bypassedGroupMention && chatType === 'group' && !text.startsWith('/')) {
+        const isMentioned = await this.isBotMentioned(mentions)
+        const groupInfo = isSessionMirrorGroup || isMentioned ? null : await this.getGroupInfo(chatId)
+        const recheck = resolveGroupMessageAccess({
+          isSessionMirrorGroup,
+          isBotMentioned: isMentioned,
+          groupInfo,
+          senderOpenId: userId,
+          botOpenId: this.botOpenId,
+          binding: this.chatBindings.get(chatId) ?? existingBinding,
+        })
+        if (!recheck.accepted) {
+          console.log(`[飞书 Bridge] 未消费的文本补做群 @ 门禁未通过，丢弃：chatId=${chatId}`)
+          return
+        }
+      }
+
       // 命令路由：命令跳过防抖立即执行；同时取消该 scope 累积的普通消息
       if (text.startsWith('/')) {
         this.messageQueue.cancel(this.resolveScope(chatId))
@@ -1054,6 +1157,10 @@ class FeishuBridge {
 
       case '/workspace':
       case '/ws': {
+        if (this.botConfig.botProfileId) {
+          await this.sendMessage(chatId, '当前聊天已绑定专属 Bot，不能直接切换工作区。请到 Locus 的 Bot 设置中修改绑定项目。')
+          return
+        }
         await this.handleWorkspaceCommand(msgCtx, arg || undefined)
         break
       }
@@ -1081,10 +1188,20 @@ class FeishuBridge {
   ): Promise<void> {
     const { chatId } = msgCtx
     const appSettings = getSettings()
+    const boundBot = this.getBoundBotProfile()
 
-    // 选择工作区：显式指定 > Bot 默认 > 应用设置 > 第一个工作区
+    // 绑定 Locus Bot 的飞书应用强制使用 Bot 专属工作区与 Bot 默认渠道/模型
     let workspaceId = overrideWorkspaceId ?? this.botConfig.defaultWorkspaceId ?? appSettings.agentWorkspaceId
-    if (!workspaceId) {
+    if (boundBot) {
+      const defaults = resolveBotFeishuSessionDefaults({
+        bot: boundBot,
+        feishuDefaultChannelId: this.botConfig.defaultChannelId,
+        feishuDefaultModelId: this.botConfig.defaultModelId,
+        appChannelId: appSettings.agentChannelId,
+        appModelId: appSettings.agentModelId,
+      })
+      workspaceId = defaults.workspaceId
+    } else if (!workspaceId) {
       const byTime = listAgentWorkspacesByUpdatedAt()
       const def = byTime.find((w) => w.slug === 'default')
       workspaceId = def?.id ?? byTime[0]?.id
@@ -1095,15 +1212,39 @@ class FeishuBridge {
       return
     }
 
-    // 渠道/模型：Bot 配置 > 应用设置
-    const channelId = this.botConfig.defaultChannelId ?? appSettings.agentChannelId
+    const channelId = boundBot
+      ? resolveBotFeishuSessionDefaults({
+          bot: boundBot,
+          feishuDefaultChannelId: this.botConfig.defaultChannelId,
+          feishuDefaultModelId: this.botConfig.defaultModelId,
+          appChannelId: appSettings.agentChannelId,
+          appModelId: appSettings.agentModelId,
+        }).channelId
+      : (this.botConfig.defaultChannelId ?? appSettings.agentChannelId)
     if (!channelId) {
       await this.sendMessage(chatId, '请先在 Locus Agent 设置中选择渠道。')
       return
     }
 
+    const modelId = boundBot
+      ? resolveBotFeishuSessionDefaults({
+          bot: boundBot,
+          feishuDefaultChannelId: this.botConfig.defaultChannelId,
+          feishuDefaultModelId: this.botConfig.defaultModelId,
+          appChannelId: appSettings.agentChannelId,
+          appModelId: appSettings.agentModelId,
+        }).modelId
+      : (this.botConfig.defaultModelId ?? appSettings.agentModelId ?? undefined)
+
     // 创建会话（使用默认标题，首次对话完成后会自动生成标题）
-    const session = await createAgentSession(title, channelId, workspaceId)
+    const session = await createAgentSession(title, channelId, workspaceId, modelId)
+    if (boundBot) {
+      updateAgentSessionMeta(session.id, {
+        botId: boundBot.id,
+        ...(boundBot.permissionMode ? { permissionMode: boundBot.permissionMode } : {}),
+        ...(boundBot.reasoningLevel ? { reasoningLevel: boundBot.reasoningLevel } : {}),
+      })
+    }
 
     // 绑定
     const binding: FeishuChatBinding = {
@@ -1113,7 +1254,7 @@ class FeishuBridge {
       sessionId: session.id,
       workspaceId,
       channelId,
-      modelId: this.botConfig.defaultModelId ?? appSettings.agentModelId ?? undefined,
+      modelId,
       source: 'feishu',
       chatType: msgCtx.chatType,
       groupName: msgCtx.groupName,
@@ -1224,8 +1365,11 @@ class FeishuBridge {
 
   private async handleListCommand(msgCtx: FeishuMessageContext): Promise<void> {
     const { chatId } = msgCtx
-    const sessions = listAgentSessions()
-    const workspaces = listAgentWorkspacesByUpdatedAt()
+    const boundBot = this.getBoundBotProfile()
+    // 与 /switch 使用同一数据源函数，保证 Bot 模式下展示的序号可精确切回
+    const sessions = getFeishuSwitchableSessions(listAgentSessions(), boundBot)
+    const allWorkspaces = listAgentWorkspacesByUpdatedAt()
+    const workspaces = boundBot ? allWorkspaces.filter((w) => w.id === boundBot.homeWorkspaceId) : allWorkspaces
     const binding = this.chatBindings.get(chatId)
     const currentWorkspaceId = binding?.workspaceId
 
@@ -1277,6 +1421,7 @@ class FeishuBridge {
       return
     }
 
+    this.textInteractions.clearForSession(binding.sessionId)
     stopAgent(binding.sessionId)
     this.markStreamingInterrupted(binding.sessionId)
     await this.sendMessage(chatId, '已停止 Agent')
@@ -1284,17 +1429,26 @@ class FeishuBridge {
 
   private async handleSwitchCommand(msgCtx: FeishuMessageContext, arg: string): Promise<void> {
     const { chatId } = msgCtx
-    const sessions = listAgentSessions()
+    const boundBot = this.getBoundBotProfile()
+    const allSessions = listAgentSessions()
 
-    // 支持序号（如 /switch 1）和 ID 前缀两种方式
-    const index = Number(arg)
-    const match = Number.isInteger(index) && index >= 1 && index <= sessions.length
-      ? sessions[index - 1]
-      : sessions.find((s) => s.id.startsWith(arg))
+    // 与 /list 共用过滤源与序号解析；Bot 模式强制只能切到 Bot 工作区会话
+    const match = resolveFeishuSwitchTarget(allSessions, boundBot, arg)
 
     if (!match) {
       await this.sendMessage(chatId, `未找到会话。使用 /list 查看可用会话。`)
       return
+    }
+
+    if (this.botConfig.botProfileId) {
+      if (!boundBot || !isFeishuSessionAllowedForBot(match.workspaceId, boundBot.homeWorkspaceId)) {
+        await this.sendMessage(chatId, 'Bot 会话只能在它自己的工作区内切换，请直接在当前会话继续提问或用 /new 新建对话。')
+        return
+      }
+      // 若历史会话尚未标 botId 但属于 Bot 工作区，切过来时补齐 botId 保持一致
+      if (match.botId !== boundBot.id) {
+        updateAgentSessionMeta(match.id, { botId: boundBot.id })
+      }
     }
 
     // 清理旧绑定的反向索引
@@ -1310,8 +1464,14 @@ class FeishuBridge {
       userId: msgCtx.senderOpenId,
       sessionId: match.id,
       workspaceId: match.workspaceId ?? this.botConfig.defaultWorkspaceId ?? appSettings.agentWorkspaceId ?? '',
-      channelId: match.channelId ?? appSettings.agentChannelId ?? '',
-      modelId: this.botConfig.defaultModelId ?? appSettings.agentModelId ?? undefined,
+      channelId: match.channelId ?? this.botConfig.defaultChannelId ?? appSettings.agentChannelId ?? '',
+      modelId: resolveFeishuSwitchModelId({
+        botBound: Boolean(this.botConfig.botProfileId),
+        botModelId: boundBot?.modelId,
+        matchModelId: match.modelId,
+        feishuDefaultModelId: this.botConfig.defaultModelId,
+        appDefaultModelId: appSettings.agentModelId,
+      }),
       source: 'feishu',
       chatType: msgCtx.chatType,
       groupName: msgCtx.groupName,
@@ -1590,8 +1750,9 @@ class FeishuBridge {
     const { chatId } = msgCtx
     let binding = this.chatBindings.get(chatId)
 
-    // 自动创建会话
-    if (!binding) {
+    // 自动创建会话（若已有绑定属于其他项目且当前为 Bot 模式，也重建到 Bot 专属工作区）
+    const boundBot = this.getBoundBotProfile()
+    if (!binding || (boundBot && binding.workspaceId !== boundBot.homeWorkspaceId)) {
       await this.createNewSession(msgCtx)
       binding = this.chatBindings.get(chatId)
       if (!binding) return
@@ -1750,19 +1911,24 @@ class FeishuBridge {
     const channelId = binding.channelId || this.botConfig.defaultChannelId || latestSettings.agentChannelId || ''
     const modelId = binding.modelId || this.botConfig.defaultModelId || latestSettings.agentModelId
 
+    const isBotBound = Boolean(this.botConfig.botProfileId)
     const input: AgentSendInput = {
       sessionId: binding.sessionId,
       userMessage: agentMessage,
       channelId,
       modelId,
       workspaceId: session.workspaceId,
-      permissionModeOverride: 'bypassPermissions',
+      // Bot 绑定模式外部唤醒统一从 plan 模式起步，审批通过后才执行写操作
+      permissionModeOverride: isBotBound ? 'plan' : 'bypassPermissions',
+      ...(isBotBound ? { botWakeSource: 'feishu' as const } : {}),
     }
 
     // 直接 await runAgentHeadless 的 Promise——它会在 orchestrator.sendMessage
     // 完整 await 结束（包含 finally { activeSessions.delete }）后才 resolve。
     // 这是消除并发守卫竞态的核心：上层 runMergedBatch 看到本 Promise resolve
     // 时，orchestrator 已经清理干净，下一个 batch 立刻调 sendMessage 不会撞守卫。
+    // 记录本轮发起人，供 plan / AskUser 文本审批绑定到发起人本人（而非会话创建者）
+    this.activeRunInitiatorBySession.set(binding.sessionId, msgCtx.senderOpenId)
     try {
       await runAgentHeadless(input, {
         source: 'feishu',
@@ -1786,12 +1952,257 @@ class FeishuBridge {
       }, piCustomTools ? { piCustomTools } : undefined)
     } catch (error) {
       console.error('[飞书 Bridge] Agent 运行异常:', redactSensitiveLogValue(error))
+    } finally {
+      this.activeRunInitiatorBySession.delete(binding.sessionId)
     }
   }
 
   // ===== EventBus 事件处理 =====
 
+  // ===== Bot 绑定模式的准入拒绝与文本审批 =====
+
+  private getBoundBotProfile() {
+    return this.botConfig.botProfileId
+      ? botProfileManager.getById(this.botConfig.botProfileId)
+      : undefined
+  }
+
+  /** 非白名单或 Bot 暂停时：静默记录与拒绝提示使用各自独立的节流 key，互不占用对方配额 */
+  private async rejectBotInbound(
+    chatId: string,
+    senderOpenId: string,
+    reason: 'bot-paused' | 'bot-missing' | 'not-allowed',
+    sendNotice = true,
+  ): Promise<void> {
+    const now = Date.now()
+    const botProfileId = this.botConfig.botProfileId
+
+    if (!sendNotice) {
+      // 静默拦截（群未 @ 且未绑定）：独立 record 节流 key，不写 notice 冷却
+      if (reason === 'not-allowed' && senderOpenId && senderOpenId !== 'unknown') {
+        const recordKey = buildRejectionThrottleKey('record', chatId, senderOpenId, botProfileId)
+        if (!shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(recordKey), now)) return
+        try {
+          await botProfileManager.recordRejectedExternalUser({
+            source: 'feishu',
+            externalUserId: senderOpenId,
+            feishuBotId: this.botConfig.id,
+            feishuBotName: this.botConfig.name,
+            ...(botProfileId ? { botProfileId } : {}),
+          })
+          this.lastRejectionNoticeAt.set(recordKey, now)
+        } catch (error) {
+          console.warn('[飞书 Bridge] 静默记录被拒用户失败:', redactSensitiveLogValue(error))
+        }
+      }
+      return
+    }
+
+    // 发送拒绝提示：独立 notice 节流 key；通过后查用户名并 await 写入被拒记录（补齐静默记录缺的 displayName）
+    const noticeKey = buildRejectionThrottleKey('notice', chatId, senderOpenId, botProfileId)
+    if (!shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(noticeKey), now)) return
+    this.lastRejectionNoticeAt.set(noticeKey, now)
+
+    if (reason === 'not-allowed' && senderOpenId && senderOpenId !== 'unknown') {
+      try {
+        const name = await this.getUserName(senderOpenId)
+        await botProfileManager.recordRejectedExternalUser({
+          source: 'feishu',
+          externalUserId: senderOpenId,
+          ...(name && name !== senderOpenId.slice(0, 8) ? { displayName: name } : {}),
+          feishuBotId: this.botConfig.id,
+          feishuBotName: this.botConfig.name,
+          ...(botProfileId ? { botProfileId } : {}),
+        })
+      } catch (error) {
+        console.warn('[飞书 Bridge] 记录被拒外部用户失败:', redactSensitiveLogValue(error))
+      }
+    }
+
+    const notice = reason === 'bot-paused'
+      ? '我当前处于暂停状态，主人恢复后即可继续为你处理任务。'
+      : reason === 'bot-missing'
+        ? '我暂时无法处理请求（主人的 Bot 配置已变动），请联系主人检查设置。'
+        : '抱歉，我还不能接收你的请求。请让主人在 Locus 的 Bot 设置中把你加入「谁能使用（Who can ask）」。'
+    try {
+      await this.sendTextMessage(chatId, notice)
+    } catch (error) {
+      console.error('[飞书 Bridge] 发送拒绝提示失败:', redactSensitiveLogValue(error))
+    }
+  }
+
+  /** 仅把本轮从飞书发起的 run 的 ExitPlanMode / AskUser 转成文本审批；桌面发起的 run 不往飞书群推送 */
+  private publishTextInteraction(
+    sessionId: string,
+    event:
+      | { type: 'exit_plan_mode_request'; request: ExitPlanModeRequest }
+      | { type: 'ask_user_request'; request: AskUserRequest },
+  ): void {
+    const initiatorUserId = this.activeRunInitiatorBySession.get(sessionId)
+    if (!initiatorUserId) return
+    const chatId = this.sessionToChat.get(sessionId)
+    if (!chatId) return
+    const binding = this.chatBindings.get(chatId)
+    if (!binding || binding.sessionId !== sessionId) return
+
+    let planExcerpt: string | undefined
+    if (event.type === 'exit_plan_mode_request') {
+      try {
+        const p = event.request.planDocument?.filePath
+        if (p && existsSync(p)) planExcerpt = readFileSync(p, 'utf-8').slice(0, 2200)
+      } catch {
+        planExcerpt = undefined
+      }
+    }
+
+    const { promptText, replaced, duplicate } = this.textInteractions.register({
+      requestId: event.request.requestId,
+      kind: event.type === 'exit_plan_mode_request' ? 'plan' : 'ask',
+      chatId,
+      sessionId,
+      userId: initiatorUserId,
+      ...(event.type === 'ask_user_request' ? { questions: event.request.questions } : {}),
+      ...(event.type === 'exit_plan_mode_request' ? { planTitle: event.request.planDocument?.displayName } : {}),
+      planExcerpt,
+    })
+    if (duplicate) return
+
+    // 同 chat 被替换掉的旧挂起请求：取消其服务层 Promise 并广播 resolved
+    for (const old of replaced) {
+      this.cancelServicePending(old, '已有新的交互请求，旧请求已取消')
+    }
+
+    this.sendTextMessage(chatId, promptText).catch((err) => {
+      console.error('[飞书 Bridge] 发送审批/问答提示失败，取消本次等待:', redactSensitiveLogValue(err))
+      const failedId = event.request.requestId
+      const failedKind: 'plan' | 'ask' = event.type === 'exit_plan_mode_request' ? 'plan' : 'ask'
+      this.textInteractions.completeResolved(failedId)
+      this.cancelServicePending(
+        { requestId: failedId, kind: failedKind, chatId, sessionId, userId: initiatorUserId, timeoutToken: null },
+        '无法将交互消息发送到飞书，请在 Locus 桌面端处理',
+      )
+    })
+  }
+
+  /** 消费发起人/非发起人的文本回复；返回 true 表示不再进入普通消息队列 */
+  private async tryHandlePendingTextInteraction(msgCtx: FeishuMessageContext, text: string): Promise<boolean> {
+    const decision = this.textInteractions.handleIncomingText({
+      chatId: msgCtx.chatId,
+      senderOpenId: msgCtx.senderOpenId,
+      text,
+    })
+
+    switch (decision.type) {
+      case 'none':
+      case 'control-command':
+        return false
+
+      case 'not-initiator': {
+        // 非发起人回复：节流提示等待发起人，消费消息（不入队成为下一轮任务）
+        const key = `wait:${msgCtx.chatId}:${msgCtx.senderOpenId}`
+        if (shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(key), Date.now(), 60_000)) {
+          this.lastRejectionNoticeAt.set(key, Date.now())
+          await this.sendTextMessage(
+            msgCtx.chatId,
+            '当前会话正在等待发起人确认计划或回答问题，请稍候（发起人回复前暂不处理新任务；紧急情况可发送 /stop）。',
+          ).catch(() => undefined)
+        }
+        return true
+      }
+
+      case 'plan-response': {
+        const { pending, response } = decision
+        const result = exitPlanService.respondToExitPlanMode({ requestId: pending.requestId, ...response })
+        this.textInteractions.completeResolved(pending.requestId)
+        // 服务层已无此请求（已被桌面端处理或已超时）：不吞消息，交回普通消息流程
+        if (!result) {
+          console.log(`[飞书 Bridge] 计划审批已在外部处理，文本作为普通消息继续：${pending.requestId}`)
+          return false
+        }
+        agentEventBus.emit(result.sessionId, {
+          kind: 'proma_event',
+          event: { type: 'exit_plan_mode_resolved', requestId: pending.requestId },
+        })
+        const ack = response.action === 'approve_bypass'
+          ? '已批准计划，开始执行。'
+          : response.action === 'deny'
+            ? '已拒绝该计划。'
+            : '已把你的修改意见发给 Agent，正在调整计划。'
+        await this.sendTextMessage(msgCtx.chatId, ack).catch(() => undefined)
+        return true
+      }
+
+      case 'ask-response': {
+        const { pending, answers } = decision
+        const sid = askUserService.respondToAskUser(pending.requestId, answers)
+        this.textInteractions.completeResolved(pending.requestId)
+        if (!sid) {
+          console.log(`[飞书 Bridge] 问答已在外部处理，文本作为普通消息继续：${pending.requestId}`)
+          return false
+        }
+        agentEventBus.emit(sid, {
+          kind: 'proma_event',
+          event: { type: 'ask_user_resolved', requestId: pending.requestId },
+        })
+        await this.sendTextMessage(msgCtx.chatId, '已收到你的回答，继续处理。').catch(() => undefined)
+        return true
+      }
+
+      case 'unparseable-answer': {
+        await this.sendTextMessage(
+          msgCtx.chatId,
+          '暂时没能识别每道题的答案，请按上面的格式重新回复（例如每题一行，或用 题号: 答案），也可发送 /stop 终止本次任务。',
+        ).catch(() => undefined)
+        return true
+      }
+    }
+  }
+
+  /** 超时回调：pending 已从 tracker 移除，这里取消服务层 Promise、广播 resolved 并通知聊天 */
+  private cancelAndNotifyPendingEntry(
+    entry: PendingBotTextInteraction,
+    reason: string,
+    sendNotice: boolean,
+  ): void {
+    this.cancelServicePending(entry, reason)
+    if (sendNotice) {
+      void this.sendTextMessage(entry.chatId, `已结束等待：${reason}`).catch(() => undefined)
+    }
+  }
+
+  private cancelServicePending(entry: PendingBotTextInteraction, reason: string): void {
+    if (entry.kind === 'ask') {
+      // cancelAskUser 内部会触发 onCancelled -> 编排器向 agentEventBus 发 ask_user_resolved
+      askUserService.cancelAskUser(entry.requestId, reason)
+    } else {
+      const result = exitPlanService.respondToExitPlanMode({ requestId: entry.requestId, action: 'deny' })
+      if (result) {
+        agentEventBus.emit(result.sessionId, {
+          kind: 'proma_event',
+          event: { type: 'exit_plan_mode_resolved', requestId: entry.requestId },
+        })
+      }
+    }
+  }
+
+  private drainAndCancelAllTextInteractions(): void {
+    const entries = this.textInteractions.drainAll()
+    for (const entry of entries) {
+      this.cancelServicePending(entry, '飞书 Bridge 已断开连接')
+    }
+  }
+
   private handleAgentPayload(sessionId: string, payload: AgentStreamPayload): void {
+    // Bot 绑定会话的 plan 计划审批与 AskUser 问答：通过飞书文本消息推送并跟踪待回复状态
+    if (this.botConfig.botProfileId && payload.kind === 'proma_event') {
+      const ev = payload.event
+      if (ev.type === 'exit_plan_mode_request' || ev.type === 'ask_user_request') {
+        this.publishTextInteraction(sessionId, ev)
+      } else if (ev.type === 'exit_plan_mode_resolved' || ev.type === 'ask_user_resolved') {
+        this.textInteractions.completeResolved(ev.requestId)
+      }
+    }
+
     // 对于飞书发起的会话，缓冲由 handleUserMessage 初始化
     // 对于桌面发起的会话，complete 事件时检查是否需要通知
     const buffer = this.sessionBuffers.get(sessionId)

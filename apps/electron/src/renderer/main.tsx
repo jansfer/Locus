@@ -14,6 +14,7 @@ import ReactDOM from 'react-dom/client'
 import { useSetAtom, useAtomValue, useStore } from 'jotai'
 import { t } from '@/i18n'
 import App from './App'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import {
   themeModeAtom,
   themeStyleAtom,
@@ -292,10 +293,10 @@ function AgentSettingsInitializer(): null {
         setAgentWorkspaces(workspaces)
         if (settings.agentWorkspaceId) {
           // 验证工作区仍然存在
-          const exists = workspaces.some((w) => w.id === settings.agentWorkspaceId)
-          setCurrentWorkspaceId(exists ? settings.agentWorkspaceId! : workspaces[0]?.id ?? null)
-        } else if (workspaces.length > 0) {
-          setCurrentWorkspaceId(workspaces[0]!.id)
+          const exists = workspaces.some((w) => w.id === settings.agentWorkspaceId && !w.botId)
+          setCurrentWorkspaceId(resolveNonBotFallbackWorkspaceId(workspaces, settings.agentWorkspaceId))
+        } else {
+          setCurrentWorkspaceId(resolveNonBotFallbackWorkspaceId(workspaces, null))
         }
         setAgentSettingsReady(true)
       }).catch((err) => {

@@ -268,6 +268,8 @@ export interface AgentPendingPrompt {
 
 export const agentSessionsAtom = atom<AgentSessionMeta[]>([])
 export const agentWorkspacesAtom = atom<AgentWorkspace[]>([])
+/** 普通项目列表用的工作区集合：隐藏 Bot 专属工作区（botId 非空） */
+export const projectWorkspacesAtom = atom((get) => get(agentWorkspacesAtom).filter((w) => !w.botId))
 export const currentAgentWorkspaceIdAtom = atom<string | null>(null)
 /** 侧栏「自动任务」合成项目组在项目列表中的位置索引（默认 0 = 最靠前；从 settings.json 加载） */
 export const automationGroupOrderAtom = atom<number>(0)

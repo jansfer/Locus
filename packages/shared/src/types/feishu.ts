@@ -57,6 +57,8 @@ export interface FeishuBotConfig {
   defaultChannelId?: string
   /** 该 Bot 的默认模型 ID */
   defaultModelId?: string
+  /** 绑定的 Locus Bot（BotProfile.id）：设置后该飞书应用作为此 Bot 的外部入口，单一事实源 */
+  botProfileId?: string
 }
 
 /** 多 Bot 配置文件（~/.proma/feishu.json 新格式） */

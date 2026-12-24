@@ -148,6 +148,7 @@ function getDraftSignature(draft: AutomationDraft): string {
     channelId: draft.channelId,
     modelId: draft.modelId ?? '',
     workspaceId: draft.workspaceId ?? '',
+    botId: draft.botId ?? '',
     permissionMode: draft.permissionMode,
     sessionMode: draft.sessionMode,
     notificationTargets: draft.notificationTargets ?? [],
@@ -172,6 +173,7 @@ function draftToCreateInput(draft: AutomationDraft): CreateAutomationInput {
     channelId: draft.channelId,
     modelId: draft.modelId,
     workspaceId: draft.workspaceId,
+    botId: draft.botId,
     permissionMode: draft.permissionMode,
     sessionMode: draft.sessionMode,
     notificationTargets: draft.notificationTargets,
@@ -198,6 +200,7 @@ function draftToUpdateInput(draft: AutomationDraft): UpdateAutomationInput {
     channelId: draft.channelId,
     modelId: draft.modelId,
     workspaceId: draft.workspaceId ?? '',
+    botId: draft.botId ?? '',
     permissionMode: draft.permissionMode,
     sessionMode: draft.sessionMode,
     notificationTargets: draft.notificationTargets ?? [],
@@ -356,7 +359,10 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
   // 编辑模式不动；用户已显式选过的也不覆盖。
   React.useEffect(() => {
     if (!formState.open || !form || form.id || form.workspaceId) return
-    const fallback = currentAgentWorkspaceId ?? workspaces[0]?.id
+    const nonBotWorkspaces = workspaces.filter((w) => !w.botId)
+    const fallback = currentAgentWorkspaceId && nonBotWorkspaces.some((w) => w.id === currentAgentWorkspaceId)
+      ? currentAgentWorkspaceId
+      : nonBotWorkspaces[0]?.id
     if (fallback) {
       setForm((prev) => (prev && !prev.id && !prev.workspaceId ? { ...prev, workspaceId: fallback } : prev))
     }
@@ -1096,11 +1102,12 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
             ) : (
               <Select
                 value={form.workspaceId ?? ''}
-                onValueChange={(v) => update({ workspaceId: v })}
+                disabled={Boolean(form.botId)}
+                onValueChange={(v) => { if (!form.botId) update({ workspaceId: v }) }}
               >
                 <SelectTrigger><SelectValue placeholder={t('automation.ui.chooseWorkspacePlaceholder')} /></SelectTrigger>
                 <SelectContent>
-                  {workspaces.map((ws) => (
+                  {workspaces.filter((ws) => !ws.botId || ws.id === form.workspaceId).map((ws) => (
                     <SelectItem key={ws.id} value={ws.id}>
                       <span className="flex items-center gap-1.5">
                         <span>{ws.name}</span>
@@ -1113,6 +1120,11 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
                   ))}
                 </SelectContent>
               </Select>
+            )}
+            {form.botId && (
+              <span className="text-xs text-muted-foreground leading-relaxed">
+                {t('bots.schedule.workspaceLockedHint')}
+              </span>
             )}
           </div>
 

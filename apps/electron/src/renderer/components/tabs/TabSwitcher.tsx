@@ -9,6 +9,7 @@ import type { ReactElement, ReactNode } from 'react'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import { useT, subscribeI18n, getI18nLanguage } from '@/i18n'
 import type { AgentSessionMeta, ConversationMeta } from '@proma/shared'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import { cn } from '@/lib/utils'
 import {
   activeTabIdAtom,
@@ -296,10 +297,11 @@ export function TabSwitcher(): ReactElement | null {
         return next
       })
 
-      if (candidate.workspaceId) {
-        setCurrentAgentWorkspaceId(candidate.workspaceId)
+      const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(candidate, store.get(agentWorkspacesAtom))
+      if (syncWorkspaceId) {
+        setCurrentAgentWorkspaceId(syncWorkspaceId)
         window.electronAPI
-          .updateSettings({ agentWorkspaceId: candidate.workspaceId })
+          .updateSettings({ agentWorkspaceId: syncWorkspaceId })
           .catch(console.error)
       }
     },

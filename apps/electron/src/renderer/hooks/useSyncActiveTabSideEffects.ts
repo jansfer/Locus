@@ -11,10 +11,12 @@
 
 import { useCallback } from 'react'
 import { useAtomValue, useSetAtom } from 'jotai'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import { appModeAtom } from '@/atoms/app-mode'
 import { currentConversationIdAtom } from '@/atoms/chat-atoms'
 import {
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentSessionIdAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
@@ -30,6 +32,7 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
   const setCurrentAgentWorkspaceId = useSetAtom(currentAgentWorkspaceIdAtom)
   const setUnviewedCompleted = useSetAtom(unviewedCompletedSessionIdsAtom)
   const agentSessions = useAtomValue(agentSessionsAtom)
+  const agentWorkspaces = useAtomValue(agentWorkspacesAtom)
 
   return useCallback<SyncActiveTabSideEffects>(
     (newActiveTab) => {
@@ -63,10 +66,11 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
 
       // 同步 workspace
       const session = agentSessions.find((s) => s.id === newActiveTab.sessionId)
-      if (session?.workspaceId) {
-        setCurrentAgentWorkspaceId(session.workspaceId)
+      const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(session, agentWorkspaces)
+      if (syncWorkspaceId) {
+        setCurrentAgentWorkspaceId(syncWorkspaceId)
         window.electronAPI.updateSettings({
-          agentWorkspaceId: session.workspaceId,
+          agentWorkspaceId: syncWorkspaceId,
         }).catch(console.error)
       }
     },
@@ -77,6 +81,7 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
       setCurrentAgentWorkspaceId,
       setUnviewedCompleted,
       agentSessions,
+      agentWorkspaces,
     ],
   )
 }

@@ -39,6 +39,8 @@ interface PendingExitPlan {
   toolInput: Record<string, unknown>
   /** 审批前复核路径归属与内容版本，防止符号链接或文件替换绕过初始校验。 */
   planDirectory?: string
+  /** 非用户正常作答的取消（abort / clearSessionPending）通知一次 */
+  onCancelled: () => void
 }
 
 /** ExitPlanMode 审批结果回调（通知编排层切换权限模式） */
@@ -68,7 +70,7 @@ export class AgentExitPlanService {
     input: Record<string, unknown>,
     signal: AbortSignal,
     sendToRenderer: (request: ExitPlanModeRequest) => void,
-    options?: { planDirectory?: string },
+    options?: { planDirectory?: string; onCancelled?: (sessionId: string, requestId: string) => void },
   ): Promise<ExitPlanPermissionResult> {
     console.log(`[ExitPlanService] handleExitPlanMode 开始: sessionId=${sessionId}, signal.aborted=${signal.aborted}`)
     const allowedPrompts = this.parseAllowedPrompts(input)
@@ -91,17 +93,25 @@ export class AgentExitPlanService {
     sendToRenderer(request)
 
     return new Promise<ExitPlanPermissionResult>((resolve) => {
+      let cancelledNotified = false
+      const onCancelled = (): void => {
+        if (cancelledNotified) return
+        cancelledNotified = true
+        options?.onCancelled?.(sessionId, request.requestId)
+      }
       this.pendingRequests.set(request.requestId, {
         resolve,
         request,
         toolInput: input,
         planDirectory: options?.planDirectory,
+        onCancelled,
       })
 
       signal.addEventListener('abort', () => {
         if (this.pendingRequests.has(request.requestId)) {
           console.warn(`[ExitPlanService] AbortSignal 触发，deny: requestId=${request.requestId}`)
           this.pendingRequests.delete(request.requestId)
+          onCancelled()
           resolve({ behavior: 'deny', message: '操作已中止' })
         }
       }, { once: true })
@@ -176,8 +186,9 @@ export class AgentExitPlanService {
   clearSessionPending(sessionId: string): void {
     for (const [requestId, pending] of this.pendingRequests) {
       if (pending.request.sessionId === sessionId) {
-        pending.resolve({ behavior: 'deny', message: '会话已结束' })
         this.pendingRequests.delete(requestId)
+        pending.onCancelled()
+        pending.resolve({ behavior: 'deny', message: '会话已结束' })
       }
     }
   }

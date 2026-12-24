@@ -115,6 +115,8 @@ export interface Automation extends AutomationActiveWindow {
   modelId?: string
   /** 工作区 ID（可选，决定子会话 cwd） */
   workspaceId?: string
+  /** 归属的 Locus Bot（BotProfile.id）：设置后定时运行归入该 Bot 并默认在 Bot 专属工作区执行 */
+  botId?: string
   /** 权限模式（无人值守运行时的工具审批策略，默认 bypassPermissions） */
   permissionMode?: AutomationPermissionMode
   /** 会话模式：daily=同一自然日内复用子会话，跨日新建（默认）；reuse=始终复用同一个子会话 */
@@ -169,6 +171,7 @@ export interface CreateAutomationInput extends AutomationActiveWindow {
   channelId: string
   modelId?: string
   workspaceId?: string
+  botId?: string
   permissionMode?: AutomationPermissionMode
   sessionMode?: AutomationSessionMode
   notificationTargets?: AutomationNotificationTarget[]
@@ -201,6 +204,7 @@ export interface UpdateAutomationInput {
   modelId?: string
   /** 工作区（用户可在创建后调整子会话归属的工作区） */
   workspaceId?: string
+  botId?: string
   permissionMode?: AutomationPermissionMode
   sessionMode?: AutomationSessionMode
   notificationTargets?: AutomationNotificationTarget[]

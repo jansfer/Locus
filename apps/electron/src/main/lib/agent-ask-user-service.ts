@@ -30,6 +30,8 @@ type PermissionResult = {
 interface PendingAskUser {
   resolve: (result: PermissionResult) => void
   request: AskUserRequest
+  /** 非用户正常作答的取消（abort / 超时取消 / clearSessionPending）通知一次 */
+  onCancelled: () => void
 }
 
 /**
@@ -52,6 +54,7 @@ export class AgentAskUserService {
     input: Record<string, unknown>,
     signal: AbortSignal,
     sendToRenderer: (request: AskUserRequest) => void,
+    options?: { onCancelled?: (sessionId: string, requestId: string) => void },
   ): Promise<PermissionResult> {
     const questions = this.parseQuestions(input)
 
@@ -63,11 +66,18 @@ export class AgentAskUserService {
     }
 
     return new Promise<PermissionResult>((resolve) => {
-      this.pendingRequests.set(request.requestId, { resolve, request })
+      let cancelledNotified = false
+      const onCancelled = (): void => {
+        if (cancelledNotified) return
+        cancelledNotified = true
+        options?.onCancelled?.(sessionId, request.requestId)
+      }
+      this.pendingRequests.set(request.requestId, { resolve, request, onCancelled })
 
       signal.addEventListener('abort', () => {
         if (this.pendingRequests.has(request.requestId)) {
           this.pendingRequests.delete(request.requestId)
+          onCancelled()
           resolve({ behavior: 'deny', message: '操作已中止' })
         }
       }, { once: true })
@@ -108,6 +118,7 @@ export class AgentAskUserService {
     if (!pending) return null
     const sessionId = pending.request.sessionId
     this.pendingRequests.delete(requestId)
+    pending.onCancelled()
     pending.resolve({ behavior: 'deny' as const, message })
     return sessionId
   }
@@ -125,8 +136,9 @@ export class AgentAskUserService {
   clearSessionPending(sessionId: string): void {
     for (const [requestId, pending] of this.pendingRequests) {
       if (pending.request.sessionId === sessionId) {
-        pending.resolve({ behavior: 'deny', message: '会话已结束' })
         this.pendingRequests.delete(requestId)
+        pending.onCancelled()
+        pending.resolve({ behavior: 'deny', message: '会话已结束' })
       }
     }
   }

@@ -83,6 +83,8 @@ import { createFallbackTitle, sanitizeGeneratedTitle, TITLE_PROMPT } from './tit
 import { claimWorkspaceMemoryRefreshOpportunity } from './agent-memory-refresh-service'
 import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
+import { botProfileManager, buildBotSystemPromptSection } from './bot-service'
+import { joinBotSystemPromptSections } from './bot-prompt-builder'
 
 // ===== 类型定义 =====
 
@@ -1238,7 +1240,15 @@ export class AgentOrchestrator {
           (request: ExitPlanModeRequest) => {
             this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'exit_plan_mode_request', request } })
           },
-          { planDirectory: sessionPlanDirectory },
+          {
+            planDirectory: sessionPlanDirectory,
+            onCancelled: (sid: string, reqId: string) => {
+              this.eventBus.emit(sid, {
+                kind: 'proma_event',
+                event: { type: 'exit_plan_mode_resolved', requestId: reqId },
+              })
+            },
+          },
         )
       }
 
@@ -1401,6 +1411,14 @@ export class AgentOrchestrator {
             (request: AskUserRequest) => {
               this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'ask_user_request', request } })
             },
+            {
+              onCancelled: (sid: string, reqId: string) => {
+                this.eventBus.emit(sid, {
+                  kind: 'proma_event',
+                  event: { type: 'ask_user_resolved', requestId: reqId },
+                })
+              },
+            },
           )
         }
 
@@ -1556,17 +1574,27 @@ export class AgentOrchestrator {
         projectInstructions?.sources.map(({ path, content }) => ({ path, content })) ?? [],
       )
       // 每次前台对话都基于受管 memory/ 的真实缺口给出渐进引导；自动化、桥接与委派绝不主动追问。
-      const projectKnowledgeMaintenanceApproved = workspaceSlug
+      const botProfile = sessionMeta?.botId ? botProfileManager.getById(sessionMeta.botId) : undefined
+      // Bot 会话不触发普通项目的“AGENTS 维护授权 / 用户画像追问 / 历史会话整理邀请”引导
+      const projectKnowledgeMaintenanceApproved = workspaceSlug && !sessionMeta?.botId
         ? isWorkspaceProjectKnowledgeMaintenanceApproved(workspaceSlug)
         : false
-      const memoryGuidance = workspaceSlug && !automationContext && !input.triggeredBy
+      const memoryGuidance = workspaceSlug && !sessionMeta?.botId && !automationContext && !input.triggeredBy
         ? getWorkspaceMemoryGuidance(workspaceSlug)
         : undefined
       // Historical sessions are supplementary evidence only. Do not invite a scan
       // before a collaboration profile has been established through real dialogue.
-      const memoryRefreshOpportunity = workspaceSlug && !automationContext && !input.triggeredBy && !memoryGuidance?.needsCollaborationProfile
+      const memoryRefreshOpportunity = workspaceSlug && !sessionMeta?.botId && !automationContext && !input.triggeredBy && !memoryGuidance?.needsCollaborationProfile
         ? claimWorkspaceMemoryRefreshOpportunity(workspaceSlug)
         : undefined
+      const botSystemPromptSection = botProfile
+        ? buildBotSystemPromptSection(botProfile.id, {
+            place: input.botWakeSource === 'feishu' || input.botWakeSource === 'slack'
+              ? input.botWakeSource
+              : (automationContext || input.triggeredBy === 'automation' ? 'automation' : 'desktop'),
+            isHomeOrDesktopSession: !input.triggeredBy || input.triggeredBy === 'user',
+          })
+        : ''
       const systemPromptAppend = buildSystemPrompt({
         workspaceName: workspace?.name,
         workspaceSlug,
@@ -1656,7 +1684,11 @@ export class AgentOrchestrator {
         ...(maxTurns != null && { maxTurns }),
         permissionMode: initialPermissionMode,
         canUseTool,
-        systemPrompt: systemPromptAppend + buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories),
+        systemPrompt: joinBotSystemPromptSections(
+          systemPromptAppend,
+          botSystemPromptSection,
+          buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories),
+        ),
         ...(instructionFiles.length > 0 && { projectInstructionFiles: instructionFiles }),
         ...(projectInstructions && {
           projectInstructionScope: {

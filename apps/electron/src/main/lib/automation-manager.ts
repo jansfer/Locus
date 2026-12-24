@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { writeJsonFileAtomic, readJsonFileSafe } from './safe-file'
 import { getAutomationsPath } from './config-paths'
+import { applyAutomationBotFields } from './bot-automation-target'
 import {
   AUTOMATION_MAX_HISTORY,
   AUTOMATION_DEFAULT_PERMISSION_MODE,
@@ -463,6 +464,7 @@ export function createAutomation(input: CreateAutomationInput): Automation {
     channelId: input.channelId,
     modelId: input.modelId,
     workspaceId: input.workspaceId,
+    ...(input.botId ? { botId: input.botId } : {}),
     permissionMode: input.permissionMode ?? AUTOMATION_DEFAULT_PERMISSION_MODE,
     sessionMode: input.sessionMode,
     notificationTargets: input.notificationTargets,
@@ -501,6 +503,7 @@ export function updateAutomation(input: UpdateAutomationInput): Automation | und
       target.lastSessionId = undefined
     }
   }
+  applyAutomationBotFields(target, input)
   if (input.permissionMode !== undefined) target.permissionMode = input.permissionMode
   if (input.sessionMode !== undefined) target.sessionMode = input.sessionMode
   if (input.notificationTargets !== undefined) target.notificationTargets = input.notificationTargets

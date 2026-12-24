@@ -575,7 +575,8 @@ function FeishuBindingsTab(): React.ReactElement {
   const t = useT()
   const bindings = useAtomValue(feishuBindingsAtom)
   const setBindings = useSetAtom(feishuBindingsAtom)
-  const workspaces = useAtomValue(agentWorkspacesAtom)
+  const allWorkspaces = useAtomValue(agentWorkspacesAtom)
+  const workspaces = React.useMemo(() => allWorkspaces.filter((w) => !w.botId), [allWorkspaces])
   const sessions = useAtomValue(agentSessionsAtom)
   const [refreshing, setRefreshing] = React.useState(false)
   const [viewMode, setViewMode] = React.useState<FeishuBindingViewMode>('active')
@@ -594,8 +595,8 @@ function FeishuBindingsTab(): React.ReactElement {
   )
 
   const workspaceById = React.useMemo(
-    () => new Map(workspaces.map((workspace) => [workspace.id, workspace])),
-    [workspaces],
+    () => new Map(allWorkspaces.map((workspace) => [workspace.id, workspace])),
+    [allWorkspaces],
   )
   const sessionById = React.useMemo(
     () => new Map(sessions.map((session) => [session.id, session])),

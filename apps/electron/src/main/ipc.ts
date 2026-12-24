@@ -440,7 +440,14 @@ import {
   listReleases as listGitHubReleases,
   getReleaseByTag,
 } from './lib/github-release-service'
-import { watchAttachedDirectory, unwatchAttachedDirectory } from './lib/workspace-watcher'
+import { watchAttachedDirectory } from './lib/workspace-watcher'
+import {
+  deleteSessionsWithStandardCleanup,
+  releaseAttachedFileWatchers,
+  releaseDirectoryWatcherIfUnreferenced,
+  removeBridgeBindingsForWorkspaceAndSessions,
+} from './lib/session-cleanup-service'
+import { agentEventBus } from './lib/agent-service'
 import {
   getFeishuConfig,
   saveFeishuConfig,
@@ -467,6 +474,9 @@ import { slackBridgeManager } from './lib/slack-bridge-manager'
 import { buildSlackManifest } from './lib/slack/manifest'
 import { getWeChatConfig } from './lib/wechat-config'
 import { wechatBridge } from './lib/wechat-bridge'
+import { registerBotIpcHandlers } from './lib/bot-ipc'
+import { botProfileManager } from './lib/bot-service'
+import { resolveAutomationBotCreateDefaults, resolveAutomationBotUpdateFields } from './lib/bot-automation-target'
 
 /** 已知编辑器应用名称白名单（macOS） */
 const KNOWN_EDITORS = [
@@ -1368,25 +1378,6 @@ export function resolveAppIconPath(variantId: string): string | null {
     return join(resourcesDir, 'icon.png')
   }
   return join(resourcesDir, 'locus-logos', `locus-${variantId}.png`)
-}
-
-function releaseDirectoryWatcherIfUnreferenced(dirPath: string): void {
-  const isStillReferenced = listAgentWorkspaces().some((workspace) =>
-    workspace.projectRootPath === dirPath
-    || getWorkspaceAttachedDirectories(workspace.slug).includes(dirPath)
-    || getWorkspaceAttachedFiles(workspace.slug).some((filePath) => dirname(filePath) === dirPath),
-  ) || listAgentSessions().some((session) =>
-    session.attachedDirectories?.includes(dirPath)
-    || session.attachedFiles?.some((filePath) => dirname(filePath) === dirPath),
-  )
-
-  if (!isStillReferenced) unwatchAttachedDirectory(dirPath)
-}
-
-function releaseAttachedFileWatchers(filePaths: readonly string[] | undefined): void {
-  for (const dirPath of new Set((filePaths ?? []).map((filePath) => dirname(filePath)))) {
-    releaseDirectoryWatcherIfUnreferenced(dirPath)
-  }
 }
 
 async function withOAuthDeviceCodeQr<T extends CodexOAuthDeviceCode | GithubCopilotOAuthDeviceCode | XaiOAuthDeviceCode>(deviceCode: T): Promise<T> {
@@ -2789,21 +2780,8 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.DELETE_SESSION,
     async (_, id: string): Promise<void> => {
-      const attachedFiles = getAgentSessionMeta(id)?.attachedFiles
-      // Tombstone first so a headless run still in async preflight cannot start
-      // or recreate its transcript after this handler removes session files.
-      await Promise.all([stopAgentAndDrain(id), browserController.deleteSession(id)])
-      // 清理权限服务中该会话的白名单
-      permissionService.clearSessionWhitelist(id)
-      permissionService.clearSessionPending(id)
-      // 清理 AskUser 服务中的待处理请求
-      askUserService.clearSessionPending(id)
-      // 清理 ExitPlanMode 服务中的待处理请求
-      exitPlanService.clearSessionPending(id)
-      clearAgentQueuedMessages(id)
-      closeTerminalsForSession(id)
-      deleteAgentSession(id)
-      releaseAttachedFileWatchers(attachedFiles)
+      // 与项目/Bot 删除共用标准墓碑 + drain + 资源清理管线
+      await deleteSessionsWithStandardCleanup([id])
     }
   )
 
@@ -2995,6 +2973,9 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(
     AGENT_IPC_CHANNELS.UPDATE_WORKSPACE,
     async (_, id: string, updates: UpdateAgentWorkspaceInput): Promise<AgentWorkspace> => {
+      if (getAgentWorkspace(id)?.botId) {
+        throw new Error('Bot 专属工作区请在 Bot 设置中修改，不能通过通用工作区接口改名或归档')
+      }
       return updateAgentWorkspace(id, updates)
     }
   )
@@ -3037,6 +3018,9 @@ export function registerIpcHandlers(): void {
       if (deletingWorkspace.slug === 'default') {
         throw new Error('默认项目不能删除')
       }
+      if (deletingWorkspace.botId) {
+        throw new Error('该目录属于 Bot 专属工作区，请在 Bot 设置中删除 Bot 或解除绑定')
+      }
       if (listAgentWorkspaces().length <= 1) {
         throw new Error('至少需要保留一个项目')
       }
@@ -3052,27 +3036,18 @@ export function registerIpcHandlers(): void {
         .filter((automation) => automation.workspaceId === id)
         .map((automation) => automation.id)
       const deletedProjectRoot = deletingWorkspace.projectRootPath
-      const removedDingTalkBindings = dingtalkBridgeManager.removeBindingsForDeletedWorkspace(id, affectedSessionIds)
-      const removedWeChatBindings = wechatBridge.removeBindingsForDeletedWorkspace(id, affectedSessionIds)
-      const removedFeishuBindings = feishuBridgeManager.removeBindingsForDeletedWorkspace(id, affectedSessionIds)
-
-      if (removedDingTalkBindings > 0) {
-        console.log(`[项目删除] 已移除 ${removedDingTalkBindings} 条钉钉聊天绑定`)
+      const removed = removeBridgeBindingsForWorkspaceAndSessions(id, affectedSessionIds)
+      if (removed.dingtalk > 0) {
+        console.log(`[项目删除] 已移除 ${removed.dingtalk} 条钉钉聊天绑定`)
       }
-      if (removedWeChatBindings > 0) {
-        console.log(`[项目删除] 已移除 ${removedWeChatBindings} 条微信聊天绑定`)
+      if (removed.wechat > 0) {
+        console.log(`[项目删除] 已移除 ${removed.wechat} 条微信聊天绑定`)
       }
-      if (removedFeishuBindings > 0) {
-        console.log(`[项目删除] 已移除 ${removedFeishuBindings} 条飞书聊天绑定`)
+      if (removed.feishu > 0) {
+        console.log(`[项目删除] 已移除 ${removed.feishu} 条飞书聊天绑定`)
       }
 
-      for (const sessionId of affectedSessionIds) {
-        // Use the same tombstone-and-drain boundary as single-session deletion.
-        // A headless/delegated run can be in preflight before it appears active.
-        await Promise.all([stopAgentAndDrain(sessionId), browserController.deleteSession(sessionId)])
-        closeTerminalsForSession(sessionId)
-        deleteAgentSession(sessionId)
-      }
+      await deleteSessionsWithStandardCleanup(affectedSessionIds)
       for (const automationId of affectedAutomationIds) {
         deleteAutomation(automationId)
       }
@@ -3835,6 +3810,11 @@ export function registerIpcHandlers(): void {
           sessionId,
           payload: { kind: 'proma_event', event: { type: 'ask_user_resolved', requestId } },
         })
+        // 广播到主进程事件总线，供外部 Bridge 同步清理文本交互待处理状态
+        agentEventBus.emit(sessionId, {
+          kind: 'proma_event',
+          event: { type: 'ask_user_resolved', requestId },
+        })
       }
     }
   )
@@ -3854,6 +3834,10 @@ export function registerIpcHandlers(): void {
         event.sender.send(AGENT_IPC_CHANNELS.STREAM_EVENT, {
           sessionId,
           payload: { kind: 'proma_event', event: { type: 'exit_plan_mode_resolved', requestId: response.requestId } },
+        })
+        agentEventBus.emit(sessionId, {
+          kind: 'proma_event',
+          event: { type: 'exit_plan_mode_resolved', requestId: response.requestId },
         })
 
         // 如果用户选择了新的权限模式，通知渲染进程更新 UI
@@ -6127,9 +6111,15 @@ export function registerIpcHandlers(): void {
       if (!isNonEmptyString(input.name)) throw new Error('name 必填')
       if (!isNonEmptyString(input.prompt)) throw new Error('prompt 必填')
       // channelId / workspaceId 允许为空（草稿态），但此时任务不能被启用
-      validateAutomationFields(input)
-      validateAutomationScheduleComplete(input)
-      const a = createAutomation(input)
+      if (input.botId && !botProfileManager.getById(input.botId)) {
+        throw new Error('所属 Bot 不存在')
+      }
+      const createInput = input.botId
+        ? { ...input, ...resolveAutomationBotCreateDefaults(input, botProfileManager.getById(input.botId)) }
+        : input
+      validateAutomationFields(createInput)
+      validateAutomationScheduleComplete(createInput)
+      const a = createAutomation(createInput)
       broadcastAutomationsChanged()
       return a
     }
@@ -6144,9 +6134,31 @@ export function registerIpcHandlers(): void {
       if (input.prompt !== undefined && !isNonBlankString(input.prompt)) throw new Error('prompt 不能为空')
       const existing = getAutomation(input.id)
       if (!existing) return undefined
-      validateAutomationFields(input)
-      validateAutomationScheduleComplete(input, existing)
-      const a = updateAutomation(input)
+      if (input.botId && !botProfileManager.getById(input.botId)) {
+        throw new Error('所属 Bot 不存在')
+      }
+      const effectiveBotId = input.botId !== undefined ? input.botId || undefined : existing.botId
+      if (effectiveBotId && !botProfileManager.getById(effectiveBotId)) {
+        throw new Error('所属 Bot 不存在')
+      }
+      // 复用纯函数拼装 Bot 字段：工作区强制锁定 Bot 专属工作区；未传 channelId 时回退 Bot 默认渠道
+      const botFields = resolveAutomationBotUpdateFields({
+        inputBotId: input.botId,
+        existingBotId: existing.botId,
+        inputWorkspaceId: input.workspaceId,
+        inputChannelId: input.channelId,
+        existingChannelId: existing.channelId,
+        bot: effectiveBotId ? botProfileManager.getById(effectiveBotId) : undefined,
+      })
+      // botId 被显式清空（''）时透传 '' 给 updateAutomation 清理
+      const automationUpdateInput = {
+        ...input,
+        ...botFields,
+        botId: input.botId === '' ? '' : botFields.botId,
+      }
+      validateAutomationFields(automationUpdateInput)
+      validateAutomationScheduleComplete(automationUpdateInput, existing)
+      const a = updateAutomation(automationUpdateInput)
       broadcastAutomationsChanged()
       return a
     }
@@ -6349,4 +6361,7 @@ export function registerIpcHandlers(): void {
   ipcMain.on(WINDOWS_AGENT_ISLAND_IPC_CHANNELS.MOUSE_LEAVE, () => {
     getAgentStatusHoverWindow().onHoverMouseLeave()
   })
+
+  // ===== Locus Bot（数字伙伴）IPC =====
+  registerBotIpcHandlers()
 }

@@ -10,6 +10,7 @@
 
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import { HelpCircle, Keyboard, Globe, PanelRight } from 'lucide-react'
 import {
   tabsAtom,
@@ -135,14 +136,15 @@ export function TabBar(): React.ReactElement {
       })
 
       const session = agentSessions.find((s) => s.id === tab.sessionId)
-      if (session?.workspaceId) {
-        setCurrentAgentWorkspaceId(session.workspaceId)
+      const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(session, agentWorkspaces)
+      if (syncWorkspaceId) {
+        setCurrentAgentWorkspaceId(syncWorkspaceId)
         window.electronAPI.updateSettings({
-          agentWorkspaceId: session.workspaceId,
+          agentWorkspaceId: syncWorkspaceId,
         }).catch(console.error)
       }
     }
-  }, [setActiveTabId, setAutomationForm, tabs, agentSessions, setAppMode, setCurrentConversationId, setCurrentAgentSessionId, setCurrentAgentWorkspaceId, setUnviewedCompleted])
+  }, [setActiveTabId, setAutomationForm, tabs, agentSessions, agentWorkspaces, setAppMode, setCurrentConversationId, setCurrentAgentSessionId, setCurrentAgentWorkspaceId, setUnviewedCompleted])
 
   const handleDragStart = React.useCallback((tabId: string, e: React.PointerEvent) => {
     if (e.button !== 0) return // 只处理左键

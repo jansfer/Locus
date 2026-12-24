@@ -26,6 +26,9 @@ import { SearchDialog } from './SearchDialog'
 import { UserAvatar } from '@/components/chat/UserAvatar'
 import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { automationFormAtom, automationsAtom } from '@/atoms/automation-atoms'
+import { botsAtom, selectedBotIdAtom, newBotDialogOpenAtom } from '@/atoms/bot-atoms'
+import { useBotNavigation } from '@/hooks/useBotNavigation'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import { planningTabAtom } from '@/atoms/planning-atoms'
 import { appModeAtom, type AppMode } from '@/atoms/app-mode'
 import { settingsOpenAtom, settingsTabAtom } from '@/atoms/settings-tab'
@@ -54,6 +57,7 @@ import {
   agentSessionPathMapAtom,
   currentAgentWorkspaceIdAtom,
   agentWorkspacesAtom,
+  agentRunningSessionIdsAtom,
   workspaceCapabilitiesVersionAtom,
   agentDiffPanelTabAtom,
   agentDiffRefreshVersionAtom,
@@ -613,6 +617,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const language = React.useSyncExternalStore(subscribeI18n, getI18nLanguage)
   const [activeView, setActiveView] = useAtom(activeViewAtom)
   const setAutomationForm = useSetAtom(automationFormAtom)
+  const bots = useAtomValue(botsAtom)
+  const runningSessionIds = useAtomValue(agentRunningSessionIdsAtom)
+  const setSelectedBotId = useSetAtom(selectedBotIdAtom)
+  const setNewBotDialogOpen = useSetAtom(newBotDialogOpenAtom)
+  const botNav = useBotNavigation()
   const setPlanningTab = useSetAtom(planningTabAtom)
   const setAgentSkillsTab = useSetAtom(agentSkillsTabAtom)
   const openWorkspaceComponent = useSetAtom(openWorkspaceComponentAtom)
@@ -1305,7 +1314,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   /** 在指定项目中创建 Agent 会话；未指定时使用当前项目 */
   const createAgentSessionInWorkspace = React.useCallback(async (workspaceId?: string): Promise<void> => {
     try {
-      const targetWorkspaceId = workspaceId ?? currentWorkspaceId ?? undefined
+      const rawTarget = workspaceId ?? currentWorkspaceId ?? undefined
+      const rawIsBotWs = rawTarget ? Boolean(workspaces.find((w) => w.id === rawTarget)?.botId) : false
+      const targetWorkspaceId = rawIsBotWs
+        ? (resolveNonBotFallbackWorkspaceId(workspaces, currentWorkspaceId) ?? undefined)
+        : rawTarget
       if (targetWorkspaceId && targetWorkspaceId !== currentWorkspaceId) {
         setCurrentWorkspaceId(targetWorkspaceId)
         window.electronAPI.updateSettings({ agentWorkspaceId: targetWorkspaceId }).catch(console.error)
@@ -1341,11 +1354,12 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     } catch (error) {
       console.error('[侧边栏] 创建 Agent 会话失败:', error)
     }
-  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap])
+  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap, workspaces])
 
   /** 切换当前项目；点击当前已选中工作区标题时则折叠/展开其会话列表 */
   const handleSelectProject = React.useCallback((workspaceId: string): void => {
-    if (workspaces.find((workspace) => workspace.id === workspaceId)?.archived) return
+    const selectedWs = workspaces.find((workspace) => workspace.id === workspaceId)
+    if (!selectedWs || selectedWs.archived || selectedWs.botId) return
     if (workspaceId === currentWorkspaceId) {
       // 点击当前工作区 → 折叠/展开会话列表
       setCollapsedWorkspaceIds((prev) => toggleSetEntry(prev, workspaceId))
@@ -1482,7 +1496,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       })
 
       if (workspaceId === currentWorkspaceId) {
-        const fallback = remainingWorkspaces.find((item) => item.slug === 'default') ?? remainingWorkspaces[0] ?? null
+        const fallbackId = resolveNonBotFallbackWorkspaceId(remainingWorkspaces, null)
+        const fallback = fallbackId ? remainingWorkspaces.find((item) => item.id === fallbackId) ?? null : null
         setCurrentWorkspaceId(fallback?.id ?? null)
         if (fallback) {
           window.electronAPI.updateSettings({ agentWorkspaceId: fallback.id }).catch(console.error)
@@ -1620,7 +1635,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     }
 
     // 构造当前显示顺序的 id 列表（真实项目 + 按当前索引插入的合成组）
-    const baseIds = workspaces.map((workspace) => workspace.id)
+    const baseIds = workspaces.filter((w) => !w.botId).map((workspace) => workspace.id)
     const oldAutoIndex = automationGroup
       ? Math.min(Math.max(automationGroupOrder, 0), baseIds.length)
       : -1
@@ -1663,7 +1678,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       const reorderedWorkspaces = newWorkspaceIds
         .map((id) => workspaces.find((w) => w.id === id))
         .filter((w): w is AgentWorkspace => !!w)
-      setWorkspaces(reorderedWorkspaces)
+      setWorkspaces([...reorderedWorkspaces, ...workspaces.filter((w) => w.botId)])
       window.electronAPI
         .reorderAgentWorkspaces(newWorkspaceIds)
         .then(setWorkspaces)
@@ -2020,10 +2035,9 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       const updated = await window.electronAPI.updateAgentWorkspace(workspaceId, { archived: !workspace.archived })
       setWorkspaces((previous) => previous.map((item) => item.id === workspaceId ? updated : item))
       if (updated.archived && currentWorkspaceId === workspaceId) {
-        const fallback = workspaces.find((item) => item.slug === 'default' && !item.archived)
-          ?? workspaces.find((item) => item.id !== workspaceId && !item.archived)
-        setCurrentWorkspaceId(fallback?.id ?? null)
-        if (fallback) void window.electronAPI.updateSettings({ agentWorkspaceId: fallback.id }).catch(console.error)
+        const fallbackId = resolveNonBotFallbackWorkspaceId(workspaces.filter((item) => item.id !== workspaceId), null)
+        setCurrentWorkspaceId(fallbackId)
+        window.electronAPI.updateSettings({ agentWorkspaceId: fallbackId ?? undefined }).catch(console.error)
       }
       toast.success(updated.archived ? t('appShell.projectArchived') : t('appShell.projectRestored'))
     } catch (error) {
@@ -2292,7 +2306,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         )
       )
 
-      const defaultWsId = workspaces.find((ws) => ws.slug === 'default')?.id ?? workspaces[0]?.id
+      const defaultWsId = workspaces.find((ws) => ws.slug === 'default')?.id ?? workspaces.find((w) => !w.botId)?.id
       for (const session of visibleHistory) {
         const targetId = session.workspaceId && sessionsByWorkspaceId.has(session.workspaceId)
           ? session.workspaceId
@@ -2592,7 +2606,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       onOpenChange={(open) => { if (!open) setMoveTargetId(null) }}
       sessionId={moveTargetId ?? ''}
       sourceWorkspaceId={moveSourceWorkspaceId ?? undefined}
-      workspaces={workspaces}
+      workspaces={workspaces.filter((ws) => !ws.botId)}
       onMoved={handleSessionMoved}
     />
   )
@@ -3722,6 +3736,85 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
           />
         )}
       </div>
+
+      {/* Locus Bot（数字伙伴）快捷区：点击名称在主工作区打开 Home Chat，齿轮进入详情与设置 */}
+      {mode === 'agent' && viewMode === 'active' && (
+        <div className="mx-3 mt-1.5 mb-1 rounded-xl border border-border/40 bg-background/30 py-1.5">
+          <div className="flex items-center justify-between px-2.5 pb-1">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedBotId(null)
+                setActiveView('bots')
+              }}
+              className="flex items-center gap-1.5 text-xs font-semibold text-foreground/75 hover:text-foreground titlebar-no-drag"
+            >
+              <Bot size={13} />
+              <span>{t('bots.sectionTitle')}</span>
+            </button>
+            <button
+              type="button"
+              aria-label={t('bots.newBot')}
+              title={t('bots.newBot')}
+              onClick={() => setNewBotDialogOpen(true)}
+              className="rounded p-0.5 text-foreground/50 hover:bg-muted hover:text-foreground titlebar-no-drag"
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+          {bots.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => setNewBotDialogOpen(true)}
+              className="w-full px-2.5 py-1 text-left text-[11px] text-muted-foreground hover:text-foreground titlebar-no-drag"
+            >
+              + {t('bots.newBot')}
+            </button>
+          ) : (
+            <div className="max-h-40 space-y-0.5 overflow-y-auto px-1.5">
+              {bots.map((b) => {
+                const isBotRunning = agentSessions.some((s) => s.botId === b.id && runningSessionIds.has(s.id))
+                const activeSessionIdNow = currentAgentSessionId
+                const isBotChatActive = activeView === 'conversations' && agentSessions.some(
+                  (s) => s.id === activeSessionIdNow && s.botId === b.id,
+                )
+                return (
+                  <div
+                    key={b.id}
+                    className={cn(
+                      'group flex items-center rounded-lg pr-1 transition-colors',
+                      isBotChatActive ? 'bg-foreground/[0.08]' : 'hover:bg-foreground/[0.05]',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => { void botNav.openBotHomeChat(b) }}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs titlebar-no-drag"
+                    >
+                      <span
+                        className={cn(
+                          'size-1.5 shrink-0 rounded-full',
+                          b.paused ? 'bg-muted-foreground/40' : isBotRunning ? 'bg-emerald-500 animate-pulse' : 'bg-emerald-500/70',
+                        )}
+                      />
+                      <span className={cn('min-w-0 flex-1 truncate', b.paused && 'opacity-60')}>{b.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t('bots.header.settingsBtn')}
+                      title={t('bots.header.settingsBtn')}
+                      onClick={() => botNav.openBotDetail(b.id, 'settings')}
+                      className="rounded p-1 text-foreground/35 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground titlebar-no-drag"
+                    >
+                      <Settings size={11} />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 原生与虚拟列表共享顶部反馈，切换视图时不沿用上一列表的滚动状态。 */}
       {mode === 'chat' && viewMode === 'active' ? (

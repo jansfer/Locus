@@ -7,7 +7,7 @@
 import * as React from 'react'
 import { useAtomValue } from 'jotai'
 import { toast } from 'sonner'
-import { agentWorkspacesAtom } from '@/atoms/agent-atoms'
+import { projectWorkspacesAtom } from '@/atoms/agent-atoms'
 import { useT } from '@/i18n'
 import { SettingsSection } from './primitives/SettingsSection'
 import { SettingsCard } from './primitives/SettingsCard'
@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button'
 
 export function BotDefaultSettings(): React.ReactElement {
   const t = useT()
-  const workspaces = useAtomValue(agentWorkspacesAtom)
+  const workspaces = useAtomValue(projectWorkspacesAtom)
 
   const [defaultWorkspaceId, setDefaultWorkspaceId] = React.useState('')
   const [loading, setLoading] = React.useState(true)

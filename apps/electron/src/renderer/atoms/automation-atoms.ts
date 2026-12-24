@@ -44,6 +44,7 @@ export interface AutomationDraft {
   channelId: string
   modelId?: string
   workspaceId?: string
+  botId?: string
   permissionMode: AutomationPermissionMode
   sessionMode: AutomationSessionMode
   notificationTargets?: AutomationNotificationTarget[]
@@ -101,6 +102,7 @@ export function automationToDraft(a: Automation): AutomationDraft {
     channelId: a.channelId,
     modelId: a.modelId,
     workspaceId: a.workspaceId,
+    botId: a.botId,
     permissionMode: a.permissionMode ?? AUTOMATION_DEFAULT_PERMISSION_MODE,
     sessionMode: a.sessionMode ?? AUTOMATION_DEFAULT_SESSION_MODE,
     notificationTargets: a.notificationTargets,
