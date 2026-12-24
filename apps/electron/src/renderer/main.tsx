@@ -292,7 +292,7 @@ function AgentSettingsInitializer(): null {
         setAgentWorkspaces(workspaces)
         if (settings.agentWorkspaceId) {
           // 验证工作区仍然存在
-          const exists = workspaces.some((w) => w.id === settings.agentWorkspaceId)
+          const exists = workspaces.some((w) => w.id === settings.agentWorkspaceId && !w.botId)
           setCurrentWorkspaceId(exists ? settings.agentWorkspaceId! : workspaces[0]?.id ?? null)
         } else if (workspaces.length > 0) {
           setCurrentWorkspaceId(workspaces[0]!.id)

@@ -43,7 +43,8 @@ export function useProjectActions(): UseProjectActionsResult {
 
   const selectProject = React.useCallback(
     (workspaceId: string, opts?: { resetView?: boolean }): void => {
-      if (workspaces.find((workspace) => workspace.id === workspaceId)?.archived) return
+      const target = workspaces.find((workspace) => workspace.id === workspaceId)
+      if (!target || target.archived || target.botId) return
       if (workspaceId === currentWorkspaceId) return
       setCurrentWorkspaceId(workspaceId)
       if (opts?.resetView !== false) setActiveView('conversations')

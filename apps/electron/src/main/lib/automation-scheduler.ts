@@ -36,6 +36,11 @@ import { getSessionContextUsageRatio } from './agent-session-usage'
 import { runAgentHeadless, isAgentSessionActive } from './agent-service'
 import { notifyAutomationRunFinished } from './automation-notification-service'
 import { planStartupCatchUps } from './automation-catch-up'
+import { botProfileManager } from './bot-service'
+import {
+  canReuseAutomationSessionForBot,
+  resolveAutomationBotRunTarget,
+} from './bot-automation-target'
 
 /** tick 周期：每 30s 检查一次到期任务（短轮询，抗休眠漂移） */
 const TICK_INTERVAL_MS = 30_000
@@ -161,6 +166,29 @@ export async function runAutomation(
   const runAt = Date.now()
 
   try {
+    // Bot 绑定解析：Bot 暂停/删除时跳过，正常运行时锁定 Bot 专属工作区与默认模型渠道
+    const bot = automation.botId ? botProfileManager.getById(automation.botId) : undefined
+    const botTarget = resolveAutomationBotRunTarget({
+      botId: automation.botId,
+      bot,
+      channelId: automation.channelId,
+      modelId: automation.modelId,
+      workspaceId: automation.workspaceId,
+    })
+    if (botTarget.skip) {
+      appendRun(automation.id, {
+        runAt,
+        sessionId: '',
+        status: 'skipped',
+        skipReason: botTarget.reason,
+        catchUp: catchUp || undefined,
+      })
+      broadcastChanged()
+      return
+    }
+    const effectiveWorkspaceId = botTarget.workspaceId ?? automation.workspaceId
+    const effectiveChannelId = botTarget.channelId
+    const effectiveModelId = botTarget.modelId
     // 根据 sessionMode 决定新建或复用子会话
     //  - reuse：lastSessionId 存在且会话还活着就复用，否则新建
     //  - daily：再叠加一层「同一自然日」+「上下文占用率 < 阈值」双重判断
@@ -173,8 +201,13 @@ export async function runAutomation(
     if (lastSessionMeta?.automationGraduated) {
       console.log(`[定时任务] ${automation.name} 上次会话已被用户接管，本次自动开新会话`)
     }
-    if (automation.lastSessionId && lastSessionMeta && !lastSessionMeta.automationGraduated) {
-      if (lastSessionMeta.workspaceId !== automation.workspaceId) {
+    if (
+      automation.lastSessionId
+      && lastSessionMeta
+      && !lastSessionMeta.automationGraduated
+      && canReuseAutomationSessionForBot(lastSessionMeta.botId, automation.botId, true)
+    ) {
+      if (lastSessionMeta.workspaceId !== effectiveWorkspaceId) {
         console.warn(`[定时任务] ${automation.name} 上次会话项目已变化，本次自动开新会话`)
       } else if (sessionMode === 'reuse') {
         reuseSessionId = automation.lastSessionId
@@ -198,8 +231,11 @@ export async function runAutomation(
     if (reuseSessionId) {
       targetSessionId = reuseSessionId
     } else {
-      const created = createAgentSession(automation.name, automation.channelId, automation.workspaceId, automation.modelId)
-      updateAgentSessionMeta(created.id, { sourceAutomationId: automation.id })
+      const created = createAgentSession(automation.name, effectiveChannelId, effectiveWorkspaceId, effectiveModelId)
+      updateAgentSessionMeta(created.id, {
+        sourceAutomationId: automation.id,
+        ...(automation.botId ? { botId: automation.botId } : {}),
+      })
       targetSessionId = created.id
       setLastSessionId(automation.id, created.id)
     }
@@ -249,9 +285,9 @@ export async function runAutomation(
           sessionId: targetSessionId,
           userMessage: automation.prompt + '\n<!--PROMA_SCHEDULED_RUN-->',
           automationContext: `这是 Locus 定时任务「${automation.name}」的自动执行（ID: ${automation.id}，${formatScheduleLabel(automation)}）。这本身就是定时任务，不要建议用户再创建定时任务。直接执行任务即可。如发现本任务连续失败、输出价值低、频率不合适或提示词不完整，可以使用 automation 工具读取并更新当前任务。`,
-          channelId: automation.channelId,
-          modelId: automation.modelId,
-          workspaceId: automation.workspaceId,
+          channelId: effectiveChannelId,
+          modelId: effectiveModelId,
+          workspaceId: effectiveWorkspaceId,
           permissionModeOverride: automation.permissionMode ?? 'bypassPermissions',
           triggeredBy: 'automation',
           startedAt: runAt,

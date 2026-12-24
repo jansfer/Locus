@@ -467,6 +467,9 @@ import { slackBridgeManager } from './lib/slack-bridge-manager'
 import { buildSlackManifest } from './lib/slack/manifest'
 import { getWeChatConfig } from './lib/wechat-config'
 import { wechatBridge } from './lib/wechat-bridge'
+import { registerBotIpcHandlers } from './lib/bot-ipc'
+import { botProfileManager } from './lib/bot-service'
+import { resolveAutomationBotCreateDefaults } from './lib/bot-automation-target'
 
 /** 已知编辑器应用名称白名单（macOS） */
 const KNOWN_EDITORS = [
@@ -3036,6 +3039,9 @@ export function registerIpcHandlers(): void {
       // 否则会先把绑定数据删光、再由 deleteAgentWorkspace 抛错，造成数据丢失与状态不一致
       if (deletingWorkspace.slug === 'default') {
         throw new Error('默认项目不能删除')
+      }
+      if (deletingWorkspace.botId) {
+        throw new Error('该目录属于 Bot 专属工作区，请在 Bot 设置中删除 Bot 或解除绑定')
       }
       if (listAgentWorkspaces().length <= 1) {
         throw new Error('至少需要保留一个项目')
@@ -6127,9 +6133,15 @@ export function registerIpcHandlers(): void {
       if (!isNonEmptyString(input.name)) throw new Error('name 必填')
       if (!isNonEmptyString(input.prompt)) throw new Error('prompt 必填')
       // channelId / workspaceId 允许为空（草稿态），但此时任务不能被启用
-      validateAutomationFields(input)
-      validateAutomationScheduleComplete(input)
-      const a = createAutomation(input)
+      if (input.botId && !botProfileManager.getById(input.botId)) {
+        throw new Error('所属 Bot 不存在')
+      }
+      const createInput = input.botId
+        ? { ...input, ...resolveAutomationBotCreateDefaults(input, botProfileManager.getById(input.botId)) }
+        : input
+      validateAutomationFields(createInput)
+      validateAutomationScheduleComplete(createInput)
+      const a = createAutomation(createInput)
       broadcastAutomationsChanged()
       return a
     }
@@ -6144,9 +6156,15 @@ export function registerIpcHandlers(): void {
       if (input.prompt !== undefined && !isNonBlankString(input.prompt)) throw new Error('prompt 不能为空')
       const existing = getAutomation(input.id)
       if (!existing) return undefined
-      validateAutomationFields(input)
-      validateAutomationScheduleComplete(input, existing)
-      const a = updateAutomation(input)
+      if (input.botId && !botProfileManager.getById(input.botId)) {
+        throw new Error('所属 Bot 不存在')
+      }
+      const effectiveInput = input.botId
+        ? { ...input, ...resolveAutomationBotCreateDefaults(input, botProfileManager.getById(input.botId)) }
+        : input
+      validateAutomationFields(effectiveInput)
+      validateAutomationScheduleComplete(effectiveInput, existing)
+      const a = updateAutomation(effectiveInput)
       broadcastAutomationsChanged()
       return a
     }
@@ -6349,4 +6367,7 @@ export function registerIpcHandlers(): void {
   ipcMain.on(WINDOWS_AGENT_ISLAND_IPC_CHANNELS.MOUSE_LEAVE, () => {
     getAgentStatusHoverWindow().onHoverMouseLeave()
   })
+
+  // ===== Locus Bot（数字伙伴）IPC =====
+  registerBotIpcHandlers()
 }

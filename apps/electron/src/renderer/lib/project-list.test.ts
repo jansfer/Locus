@@ -18,6 +18,15 @@ describe('项目列表过滤', () => {
     expect(filterProjectWorkspaces(projects, '', true).map((item) => item.id)).toEqual(['archived'])
     expect(projects).toHaveLength(2)
   })
+  test('Given 包含 Bot 专属工作区（含已归档的 Bot 工作区） When 获取普通项目列表 Then Bot 工作区始终隐藏', () => {
+    const botWs = { id: 'bot-ws', name: '小研（Bot）', slug: 'bot-abc123', botId: 'p1', createdAt: 1, updatedAt: 1 }
+    const archivedBotWs = { ...botWs, id: 'bot-ws-arch', archived: true }
+    const mixed = [...projects, botWs, archivedBotWs]
+    expect(filterProjectWorkspaces(mixed, '', false).map((w) => w.id)).toEqual(['active'])
+    expect(filterProjectWorkspaces(mixed, '', true).map((w) => w.id)).toEqual(['archived'])
+    expect(filterProjectWorkspaces(mixed, 'bot', true)).toEqual([])
+    expect(getProjectSections(mixed, '', true)).toEqual({ active: [projects[0]!], archived: [projects[1]!] })
+  })
   test('Given 名称或路径关键字 When 搜索 Then 忽略大小写和两端空格且无匹配返回空列表', () => {
     expect(filterProjectWorkspaces(projects, ' LOCUS ', false)).toHaveLength(1)
     expect(filterProjectWorkspaces(projects, 'd:/work', false)).toHaveLength(1)

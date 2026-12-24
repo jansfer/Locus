@@ -29,6 +29,8 @@ export interface AgentWorkspace {
   projectRootStatus?: LocalProjectRootStatus
   /** 归档只影响项目列表展示，不删除文件或会话。 */
   archived?: boolean
+  /** 关联的 Locus Bot（BotProfile.id）；设置后作为 Bot 专属工作区在普通项目列表隐藏 */
+  botId?: string
   /** 创建时间戳 */
   createdAt: number
   /** 更新时间戳 */
@@ -843,6 +845,8 @@ export interface AgentSessionMeta {
   delegationDepth?: number
   /** 委派目标摘要，便于 UI 展示和追溯 */
   delegationGoal?: string
+  /** 归属的 Locus Bot（BotProfile.id）；未设置则为普通会话 */
+  botId?: string
   /** 创建时间戳 */
   createdAt: number
   /** 更新时间戳 */
@@ -1333,6 +1337,8 @@ export interface AgentSendInput {
   triggeredBy?: 'user' | 'automation' | 'delegation' | 'external'
   /** 定时任务执行上下文（注入到系统提示词，用户不可见） */
   automationContext?: string
+  /** Bot 被外部渠道唤醒的来源提示（影响 Bot 提示词中的汇报位置说明） */
+  botWakeSource?: 'feishu' | 'slack'
 }
 
 // ===== Agent 队列消息 =====

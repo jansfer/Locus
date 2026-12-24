@@ -10,6 +10,8 @@ import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { LeftSidebar } from './LeftSidebar'
 import { RightSidePanel } from './RightSidePanel'
+import { NewBotDialog } from '@/components/bots/NewBotDialog'
+import { useBotsSync } from '@/hooks/useBotsSync'
 import { MainArea } from '@/components/tabs/MainArea'
 import { appModeAtom } from '@/atoms/app-mode'
 import { agentDiffPanelTabAtom, agentSessionComponentOpenMapAtom, agentSessionsAtom, agentSidePanelLayoutAtomFamily, agentSidePanelLayoutMapAtom, agentSidePanelSplitMapAtom, currentAgentSessionIdAtom, currentSessionSidePanelOpenAtom, isWorkspaceComponentTab, pruneAgentSidePanelLayouts, fileBrowserExpandedPathsAtom, fileBrowserScrollTopMapAtom, pruneFileBrowserStateMap } from '@/atoms/agent-atoms'
@@ -71,6 +73,7 @@ function clampLeftSidebarWidth(width: number): number {
 }
 
 export function AppShell(): React.ReactElement {
+  useBotsSync()
   const appMode = useAtomValue(appModeAtom)
   const { workspaces, currentWorkspaceId } = useProjectActions()
   const currentWorkspace = workspaces.find((workspace) => workspace.id === currentWorkspaceId)
@@ -407,6 +410,7 @@ export function AppShell(): React.ReactElement {
             )}
         </div>
         {currentWorkspace && <WorkspaceMemoryChangeObserver workspaceSlug={currentWorkspace.slug} />}
+        <NewBotDialog />
         {settingsOpen && (
           <div className="absolute inset-0 z-[60]">
             <SettingsPanel onClose={() => setSettingsOpen(false)} />

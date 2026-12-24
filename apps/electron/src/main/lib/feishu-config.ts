@@ -9,11 +9,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { safeStorage } from 'electron'
 import { getFeishuConfigPath } from './config-paths'
+import { writeJsonFileAtomic } from './safe-file'
 import { redactSensitiveLogValue } from './bridge-log-redaction'
 import { normalizeFeishuDomain } from './feishu-domain'
+import { applyFeishuBotProfileBinding } from './feishu/bot-profile-routing'
 import type {
   FeishuConfig,
   FeishuConfigInput,
@@ -87,8 +89,8 @@ function readRawConfig(): FeishuMultiBotConfig {
     // v1 格式 → 迁移
     const v1 = data as unknown as FeishuConfig
     const v2 = migrateV1ToV2(v1)
-    // 写回迁移后的新格式
-    writeFileSync(configPath, JSON.stringify(v2, null, 2), 'utf-8')
+    // 写回迁移后的新格式（原子写）
+    writeJsonFileAtomic(configPath, v2)
     console.log('[飞书配置] 已从 v1 迁移到 v2 多 Bot 格式')
     return v2
   } catch (error) {
@@ -99,7 +101,7 @@ function readRawConfig(): FeishuMultiBotConfig {
 
 function writeMultiConfig(config: FeishuMultiBotConfig): void {
   const configPath = getFeishuConfigPath()
-  writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8')
+  writeJsonFileAtomic(configPath, config)
 }
 
 // ===== 多 Bot API =====
@@ -136,6 +138,8 @@ export function saveFeishuBotConfig(input: FeishuBotConfigInput): FeishuBotConfi
       defaultWorkspaceId: input.defaultWorkspaceId ?? existing.defaultWorkspaceId,
       defaultChannelId: input.defaultChannelId ?? existing.defaultChannelId,
       defaultModelId: input.defaultModelId ?? existing.defaultModelId,
+      // 绑定 Locus Bot 的关系不随常规名称/Token 保存丢失
+      ...(existing.botProfileId ? { botProfileId: existing.botProfileId } : {}),
     }
     config.bots[idx] = updated
     writeMultiConfig(config)
@@ -159,6 +163,16 @@ export function saveFeishuBotConfig(input: FeishuBotConfigInput): FeishuBotConfi
   writeMultiConfig(config)
   console.log(`[飞书配置] 新 Bot "${bot.name}" 已创建 (${bot.id})`)
   return bot
+}
+
+/** 绑定或解绑飞书应用到 Locus Bot（BotProfile.id）；传 undefined 表示解绑 */
+export function setFeishuBotProfileBinding(botId: string, botProfileId: string | undefined): FeishuBotConfig {
+  const config = readRawConfig()
+  const nextBots = applyFeishuBotProfileBinding(config.bots, botId, botProfileId)
+  writeMultiConfig({ ...config, bots: nextBots })
+  const updated = nextBots.find((b) => b.id === botId)!
+  console.log(`[飞书配置] 应用 "${updated.name}" ${botProfileId ? `已绑定 Bot ${botProfileId}` : '已解绑 Locus Bot'}`)
+  return updated
 }
 
 /** 删除 Bot */

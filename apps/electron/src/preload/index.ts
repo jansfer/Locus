@@ -6,7 +6,7 @@
  */
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, CHAT_IPC_CHANNELS, AGENT_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, SYSTEM_PROMPT_IPC_CHANNELS, CHAT_TOOL_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, AGENT_ISLAND_IPC_CHANNELS, TERMINAL_IPC_CHANNELS } from '@proma/shared'
+import { IPC_CHANNELS, CHANNEL_IPC_CHANNELS, CHAT_IPC_CHANNELS, AGENT_IPC_CHANNELS, BOT_IPC_CHANNELS, ENVIRONMENT_IPC_CHANNELS, INSTALLER_IPC_CHANNELS, PROXY_IPC_CHANNELS, GITHUB_RELEASE_IPC_CHANNELS, SYSTEM_PROMPT_IPC_CHANNELS, CHAT_TOOL_IPC_CHANNELS, FEISHU_IPC_CHANNELS, DINGTALK_IPC_CHANNELS, SLACK_IPC_CHANNELS, WECHAT_IPC_CHANNELS, AUTOMATION_IPC_CHANNELS, PLANNING_IPC_CHANNELS, VAULT_IPC_CHANNELS, AGENT_ISLAND_IPC_CHANNELS, TERMINAL_IPC_CHANNELS } from '@proma/shared'
 import { USER_PROFILE_IPC_CHANNELS, SETTINGS_IPC_CHANNELS, SCRATCH_PAD_IPC_CHANNELS, APP_ICON_IPC_CHANNELS, DOCK_BADGE_IPC_CHANNELS, STORAGE_IPC_CHANNELS } from '../types'
 import type {
   RuntimeStatus,
@@ -1396,6 +1396,32 @@ export interface ElectronAPI {
   /** Windows: 悬停窗鼠标进入/离开通知主进程 */
   hoverMouseEnter: () => void
   hoverMouseLeave: () => void
+
+  // ===== Locus Bot（数字伙伴） =====
+  listBots: () => Promise<import('@proma/shared').BotProfile[]>
+  createBot: (input: import('@proma/shared').CreateBotInput) => Promise<import('@proma/shared').BotProfile>
+  updateBot: (input: import('@proma/shared').UpdateBotInput) => Promise<import('@proma/shared').BotProfile>
+  deleteBot: (input: { id: string; deleteWorkspaceFiles?: boolean }) => Promise<{ ok: true }>
+  getBotSoul: (botId: string) => Promise<{ content: string; isStarter: boolean; soulPath: string }>
+  saveBotSoul: (botId: string, content: string, expectedContent?: string) => Promise<{ content: string; isStarter: boolean; soulPath: string }>
+  ensureBotHomeChat: (botId: string) => Promise<{ sessionId: string }>
+  createBotChat: (botId: string, title?: string) => Promise<{ sessionId: string }>
+  uploadBotAvatar: (
+    botId: string,
+    dataBase64: string,
+    extension: 'png' | 'jpg' | 'jpeg' | 'webp',
+  ) => Promise<import('@proma/shared').BotProfile>
+  getBotAvatarDataUrl: (botId: string) => Promise<string | null>
+  bindFeishuAppToBot: (
+    botProfileId: string | null,
+    feishuBotId: string,
+  ) => Promise<import('@proma/shared').FeishuBotConfig>
+  listRejectedBotUsers: () => Promise<import('@proma/shared').RejectedExternalUser[]>
+  addRejectedUserToBot: (
+    botId: string,
+    entry: import('@proma/shared').RejectedExternalUser,
+  ) => Promise<import('@proma/shared').BotProfile>
+  onBotChanged: (callback: (event: { type: 'created' | 'updated' | 'deleted'; botId: string }) => void) => () => void
 }
 
 /**
@@ -3177,6 +3203,30 @@ const electronAPI: ElectronAPI = {
   },
   hoverMouseEnter: () => { ipcRenderer.send(WINDOWS_AGENT_ISLAND_IPC_CHANNELS.MOUSE_ENTER) },
   hoverMouseLeave: () => { ipcRenderer.send(WINDOWS_AGENT_ISLAND_IPC_CHANNELS.MOUSE_LEAVE) },
+
+  // ===== Locus Bot（数字伙伴） =====
+  listBots: () => ipcRenderer.invoke(BOT_IPC_CHANNELS.LIST),
+  createBot: (input) => ipcRenderer.invoke(BOT_IPC_CHANNELS.CREATE, input),
+  updateBot: (input) => ipcRenderer.invoke(BOT_IPC_CHANNELS.UPDATE, input),
+  deleteBot: (input) => ipcRenderer.invoke(BOT_IPC_CHANNELS.DELETE, input),
+  getBotSoul: (botId) => ipcRenderer.invoke(BOT_IPC_CHANNELS.GET_SOUL, { botId }),
+  saveBotSoul: (botId, content, expectedContent) =>
+    ipcRenderer.invoke(BOT_IPC_CHANNELS.SAVE_SOUL, { botId, content, expectedContent }),
+  ensureBotHomeChat: (botId) => ipcRenderer.invoke(BOT_IPC_CHANNELS.ENSURE_HOME_CHAT, { botId }),
+  createBotChat: (botId, title) => ipcRenderer.invoke(BOT_IPC_CHANNELS.CREATE_CHAT, { botId, title }),
+  uploadBotAvatar: (botId, dataBase64, extension) =>
+    ipcRenderer.invoke(BOT_IPC_CHANNELS.UPLOAD_AVATAR, { botId, dataBase64, extension }),
+  getBotAvatarDataUrl: (botId) => ipcRenderer.invoke(BOT_IPC_CHANNELS.AVATAR_DATA, { botId }),
+  bindFeishuAppToBot: (botProfileId, feishuBotId) =>
+    ipcRenderer.invoke(BOT_IPC_CHANNELS.BIND_FEISHU_APP, { botProfileId, feishuBotId }),
+  listRejectedBotUsers: () => ipcRenderer.invoke(BOT_IPC_CHANNELS.LIST_REJECTED_USERS),
+  addRejectedUserToBot: (botId, entry) =>
+    ipcRenderer.invoke(BOT_IPC_CHANNELS.ADD_REJECTED_USER, { botId, entry }),
+  onBotChanged: (callback) => {
+    const listener = (_: Electron.IpcRendererEvent, data: { type: 'created' | 'updated' | 'deleted'; botId: string }): void => callback(data)
+    ipcRenderer.on(BOT_IPC_CHANNELS.CHANGED, listener)
+    return () => { ipcRenderer.removeListener(BOT_IPC_CHANNELS.CHANGED, listener) }
+  },
 }
 
 // 将 API 暴露到渲染进程的 window 对象上

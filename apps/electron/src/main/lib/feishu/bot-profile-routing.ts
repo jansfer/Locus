@@ -1,0 +1,88 @@
+/**
+ * 飞书应用绑定 Locus BotProfile 时的准入与路由规则（纯函数，可独立测试）。
+ *
+ * 要点：
+ * - 单一事实源在 FeishuBotConfig.botProfileId；未设置时完全保持原有飞书 Bridge 行为。
+ * - 绑定后每条入站消息（含已有绑定 chat 内的消息、斜杠命令）都先过 Who can ask 白名单；
+ *   open_id 在飞书中按应用隔离，因此成员可通过 externalWorkspaceId（存内部 FeishuBotConfig.id）限定来源应用。
+ */
+
+import type { BotProfile } from '@proma/shared'
+
+export type FeishuBotAdmission =
+  | { action: 'legacy' }
+  | { action: 'allow' }
+  | { action: 'reject'; reason: 'bot-paused' | 'bot-missing' | 'not-allowed' }
+
+export const FEISHU_REJECTION_NOTICE_COOLDOWN_MS = 10 * 60 * 1000
+
+export function decideFeishuBotAdmission(input: {
+  feishuBotConfigId: string
+  boundBotProfileId?: string
+  bot?: BotProfile | null
+  senderOpenId: string
+}): FeishuBotAdmission {
+  if (!input.boundBotProfileId) return { action: 'legacy' }
+  if (!input.bot) return { action: 'reject', reason: 'bot-missing' }
+  if (input.bot.paused) return { action: 'reject', reason: 'bot-paused' }
+  if (!input.senderOpenId || input.senderOpenId === 'unknown') {
+    return { action: 'reject', reason: 'not-allowed' }
+  }
+  const allowed = input.bot.members.some((m) =>
+    m.source === 'feishu'
+    && m.externalUserId === input.senderOpenId
+    && (!m.externalWorkspaceId || m.externalWorkspaceId === input.feishuBotConfigId))
+  return allowed ? { action: 'allow' } : { action: 'reject', reason: 'not-allowed' }
+}
+
+/** 冷却期内对同一用户只发一次拒绝提示，避免群聊刷屏 */
+export function shouldSendFeishuRejectionNotice(
+  lastNotifiedAtMs: number | undefined,
+  nowMs: number,
+  cooldownMs = FEISHU_REJECTION_NOTICE_COOLDOWN_MS,
+): boolean {
+  if (lastNotifiedAtMs === undefined) return true
+  return nowMs - lastNotifiedAtMs >= cooldownMs
+}
+
+export function resolveBotFeishuSessionDefaults(input: {
+  bot: Pick<BotProfile, 'homeWorkspaceId' | 'channelId' | 'modelId'>
+  feishuDefaultChannelId?: string
+  feishuDefaultModelId?: string
+  appChannelId?: string
+  appModelId?: string
+}): { workspaceId: string; channelId: string; modelId?: string } {
+  return {
+    workspaceId: input.bot.homeWorkspaceId,
+    channelId: input.bot.channelId || input.feishuDefaultChannelId || input.appChannelId || '',
+    modelId: input.bot.modelId || input.feishuDefaultModelId || input.appModelId || undefined,
+  }
+}
+
+/** 绑定 Bot 的飞书应用不允许 /switch 切到非 Bot 专属工作区的会话 */
+/** 绑定/解绑飞书应用的 botProfileId（纯函数，返回新数组；已绑其他 Bot 时拒绝覆盖） */
+export function applyFeishuBotProfileBinding<T extends { id: string; botProfileId?: string }>(
+  bots: readonly T[],
+  feishuBotId: string,
+  botProfileId: string | undefined,
+): T[] {
+  const target = bots.find((b) => b.id === feishuBotId)
+  if (!target) throw new Error(`feishu_bot_not_found: 飞书应用配置不存在（${feishuBotId}）`)
+  if (botProfileId && target.botProfileId && target.botProfileId !== botProfileId) {
+    throw new Error('feishu_app_already_bound: 该飞书应用已绑定其他 Bot，请先解绑')
+  }
+  return bots.map((b) => {
+    if (b.id !== feishuBotId) return b
+    const next = { ...b }
+    if (botProfileId) next.botProfileId = botProfileId
+    else delete next.botProfileId
+    return next
+  })
+}
+
+export function isFeishuSessionAllowedForBot(
+  sessionWorkspaceId: string | undefined,
+  botHomeWorkspaceId: string,
+): boolean {
+  return sessionWorkspaceId === botHomeWorkspaceId
+}

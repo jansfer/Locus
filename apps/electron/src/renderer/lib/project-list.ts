@@ -12,6 +12,7 @@ export function filterProjectWorkspaces(
   workspaces: readonly AgentWorkspace[], query: string, archived = false,
 ): AgentWorkspace[] {
   const needle = query.trim().toLocaleLowerCase()
-  return workspaces.filter((workspace) => Boolean(workspace.archived) === archived
+  return workspaces.filter((workspace) => !workspace.botId
+    && Boolean(workspace.archived) === archived
     && (!needle || [workspace.name, workspace.projectRootPath ?? ''].some((text) => text.toLocaleLowerCase().includes(needle))))
 }

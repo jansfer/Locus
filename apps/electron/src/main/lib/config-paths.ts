@@ -861,3 +861,12 @@ export function getAutomationsPath(): string {
 export function getPlanningDatabasePath(): string {
   return join(getConfigDir(), 'planning.db')
 }
+
+/**
+ * 获取 Locus Bot（BotProfile）索引文件路径
+ *
+ * @returns ~/.proma/bots.json（开发模式 ~/.proma-dev/bots.json）
+ */
+export function getBotsPath(): string {
+  return join(getConfigDir(), 'bots.json')
+}

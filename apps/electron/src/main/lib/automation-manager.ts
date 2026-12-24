@@ -463,6 +463,7 @@ export function createAutomation(input: CreateAutomationInput): Automation {
     channelId: input.channelId,
     modelId: input.modelId,
     workspaceId: input.workspaceId,
+    ...(input.botId ? { botId: input.botId } : {}),
     permissionMode: input.permissionMode ?? AUTOMATION_DEFAULT_PERMISSION_MODE,
     sessionMode: input.sessionMode,
     notificationTargets: input.notificationTargets,
@@ -498,6 +499,13 @@ export function updateAutomation(input: UpdateAutomationInput): Automation | und
     if (nextWorkspaceId !== target.workspaceId) {
       target.workspaceId = nextWorkspaceId
       // 会话 cwd 与项目绑定；项目改变后不能复用旧会话。
+      target.lastSessionId = undefined
+    }
+  }
+  if (input.botId !== undefined) {
+    const nextBotId = input.botId || undefined
+    if (nextBotId !== target.botId) {
+      target.botId = nextBotId
       target.lastSessionId = undefined
     }
   }

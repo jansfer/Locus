@@ -68,3 +68,7 @@ export * from './agent-island'
 
 // 用户授权的 Markdown Vault 相关类型
 export * from './vault'
+
+// Locus Bot（数字伙伴 / BotProfile）相关类型
+export * from './bot'
+export * from './bot-templates'

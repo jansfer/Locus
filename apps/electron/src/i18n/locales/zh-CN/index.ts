@@ -42,6 +42,7 @@ import { quickTask } from './quickTask'
 import { misc } from './misc'
 import { uiCommon } from './uiCommon'
 import { appBoot } from './appBoot'
+import { bots } from './bots'
 
 export const zhCN = {
   common,
@@ -81,4 +82,5 @@ export const zhCN = {
   misc,
   uiCommon,
   appBoot,
+  bots,
 } as const
