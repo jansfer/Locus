@@ -2,7 +2,7 @@
 
 > 日期：2026-12-24  
 > 状态：**MVP 已实现**（提交在分支 `jansfer/feat-orca-bot-plan`，未依赖 Slack 改动）  
-> 包版本：`@proma/shared` `0.1.84`、`@proma/electron` `0.19.93`（含一轮独立审查修复）  
+> 包版本：`@proma/shared` `0.1.85`、`@proma/electron` `0.19.94`（含两轮独立审查修复）  
 > 参考来源：`stablyai/orca` `main`（MIT，`package.json` `1.4.214`，GitHub Trees/Blobs API 核实源码）、本机已安装 Orca 实测（`~/.orca/bots/` 真实目录、`%APPDATA%/orca/` 落盘文件、`orca bot --help`）、Locus 仓库源码与根目录 `AGENTS.md`。
 
 ---
@@ -192,8 +192,8 @@ Locus 现有「Bot」均指 IM 应用：`SettingsTab = 'bots'`、`BotHubSettings
 
 ### 4.3 删除与生命周期保护
 
-- 默认删除（`deleteWorkspaceFiles: false`）：先对所有 `botId` 匹配的会话执行**无墓碑停止 + 清理 pending/队列**（`stopSessionsWithoutTombstone` → `stopAgentForArchive`，避免运行中的 run 在归档后继续执行，也不写会阻止恢复的删除墓碑），再将其名下会话标记**归档**、删除 `BotProfile`、**暂停**关联 `Automation`、**解绑所有指向它的飞书应用**并重启对应 Bridge、若全局默认项目指向该 Bot 工作区则回退普通默认项目；磁盘 workspace 目录保留。
-- 勾选彻底删除目录（`deleteWorkspaceFiles: true`）：先用 `assertSafeBotWorkspace` 校验 `ws.botId` 存在、`slug` 以 `bot-` 开头、无路径分隔符与越界（`basename(resolve(slug)) === slug`），先停止并删除该工作区内会话记录，再删除 workspace 索引与目录。单测覆盖伪造 `../escape` slug 拒绝删除。
+- 默认删除（`deleteWorkspaceFiles: false`）：先对所有 `botId` 匹配的会话执行停止 + 清理 pending/队列（`stopSessionsWithoutTombstone` → `stopAgentForArchive`，与 `/stop` 一致在 preflight/队列窗口写一次性 `stopBeforeRun` 标志拦截随后启动的 run 但不写删除墓碑，标志消费一次后不影响后续手动恢复），再将其名下会话标记**归档**、删除 `BotProfile`、**暂停**关联 `Automation`、**解绑所有指向它的飞书应用**并重启对应 Bridge、若全局默认项目指向该 Bot 工作区则回退普通默认项目；磁盘 workspace 目录保留。
+- 勾选彻底删除目录（`deleteWorkspaceFiles: true`）：先用 `assertSafeBotWorkspace(ws, expectedBotId)` 校验 `ws.botId === bot.id`、`slug` 以 `bot-` 开头、无路径分隔符与越界；**先把工作区内不属于该 `botId` 的会话迁移回普通默认/普通工作区并同步飞书桥绑定**，再按 `s.botId === botId` 过滤走标准墓碑清理删除会话，最后删除 workspace 索引与目录并释放旧项目目录 watcher。单测覆盖伪造 `../escape` slug 和错误 `botId` 归属拒绝删除，以及外部会话先迁移后删目录的顺序。
 
 ### 4.4 IPC 四层契约与模块划分
 
@@ -291,7 +291,7 @@ Locus 现有「Bot」均指 IM 应用：`SettingsTab = 'bots'`、`BotHubSettings
 - **本地 JSON 原子写**：全部走 `safe-file.ts`，无新增数据库；保留 `@proma/*`、`~/.proma`、`proma-file://` 等内部标识。
 - **Pi runtime 与指令注入**：只用 Pi runtime，`SOUL.md` 走 orchestrator 显式拼入 `systemPrompt`，未恢复任何环境式 `AGENTS.md`/`CLAUDE.md` 自动发现；未改动 `project-instruction-resolver.ts` 的显式授权边界。
 - **i18n**：新建 `locales/zh-CN/bots.ts` 与 `locales/en/bots.ts`，在两边 `index.ts` 注册；`MirrorStructure` 与 `i18n.test.ts` 键集合一致性测试通过。主进程飞书拒绝提示文本沿用飞书 Bridge 文件原有的中文消息惯例。
-- **版本号**：首个提交升至 `0.1.83` / `0.19.92`，审查修复提交再升至 `0.1.84` / `0.19.93`（`bun.lock` 同步）。`apps/cli` 与 `default-skills` 未修改，`release-notes/` 未触碰。`apps/cli` 与 `default-skills` 未修改。`release-notes/` 未触碰。
+- **版本号**：首个提交升至 `0.1.83` / `0.19.92`，第一轮审查修复升至 `0.1.84` / `0.19.93`，第二轮复审修复升至 `0.1.85` / `0.19.94`（`bun.lock` 同步）。`apps/cli` 与 `default-skills` 未修改，`release-notes/` 未触碰。
 - **品牌与合规**：无新 npm 依赖（头像缩放复用已有 `sharp`），无 Orca mascot 美术资源复制（只用 Locus 自有 `locus-logos`），无上游商业链接引入。
 
 ---
@@ -373,7 +373,15 @@ Ran 112 tests across 11 files.
 
 ---
 
-## 八、独立审查修复记录（追加提交）
+## 八、两轮独立审查修复记录（追加提交）
+
+**第二轮复审追加修复**：
+- `stopAgentForArchive` 改为与普通 `stopAgent` 相同的 `shouldStopBeforeAgentRun(startingAgentSessions.has, agentQueueCoordinator.isDispatching)` 决策，覆盖桌面发送 `reserveAgentSessionStart` 后到 `sendMessage` 之间的异步 preflight 窗口，且不写永久删除墓碑（一次性标志被 `completeBeforeRun` 消费后不影响手动恢复）。
+- 新增 `assertSessionWorkspaceMoveAllowed` 并在 `moveSessionToWorkspace` 最前置执行：`MOVE_SESSION_TO_WORKSPACE` 拒绝普通会话迁入 Bot 工作区及 Bot 会话迁往非所属工作区；`MoveSessionDialog` 过滤 `!ws.botId`；彻底删除前先把工作区内非本 `botId` 会话迁往普通回退工作区并同步飞书桥绑定（无回退项目时安全中止删除）。
+- `saveAvatarPng`、`recordRejectedExternalUser`、`addMemberFromRejected` 全部纳入 `runExclusive` 异步串行队列并由调用方 `await`；`update` 在 `projectRootPath` await 后重新 `readFileData()` 用 `applyBotUpdatePatch` 只合并本次 patch 字段。
+- 补 `TabBar`/`useSyncActiveTabSideEffects` 的 `agentWorkspaces` 依赖；静默记录用独立 `record:` 节流 key 而拒绝提示用 `notice:` key（后续 @Bot 提问不会被静默冷却压住且能补齐 displayName）；Automation UPDATE 用 `resolveAutomationBotUpdateFields` 在未传 channelId 时回退 `bot.channelId`；`BotsView` 表单只在选中 Bot 且处于 schedule 标签时渲染，并在离开 schedule/切换 Bot/卸载时清理 Bot 来源的表单草稿；文档重复句与删除措辞已修正。
+
+**第一轮审查修复**：
 
 针对独立审查提出的 3 项阻断、8 项重要与建议改进全部核对代码事实后修复：
 

@@ -81,6 +81,7 @@ export function useSyncActiveTabSideEffects(): SyncActiveTabSideEffects {
       setCurrentAgentWorkspaceId,
       setUnviewedCompleted,
       agentSessions,
+      agentWorkspaces,
     ],
   )
 }

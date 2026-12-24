@@ -56,6 +56,9 @@ function assertNonEmptyString(value: unknown, label: string): void {
 export function registerBotIpcHandlers(): void {
   initBotRuntimeHooks({
     restartOrStopFeishuApp,
+    syncFeishuWorkspaceForSession: (sessionId, workspaceId) => {
+      feishuBridgeManager.syncWorkspaceForSession(sessionId, workspaceId)
+    },
     onBotsChanged: broadcastBotsChanged,
     onAutomationsChanged: () => {
       for (const win of BrowserWindow.getAllWindows()) {
@@ -163,11 +166,11 @@ export function registerBotIpcHandlers(): void {
 
   ipcMain.handle(
     BOT_IPC_CHANNELS.ADD_REJECTED_USER,
-    (_, input: { botId: string; entry: RejectedExternalUser }) => {
+    async (_, input: { botId: string; entry: RejectedExternalUser }) => {
       assertObject(input, 'input')
       assertNonEmptyString(input.botId, 'botId')
       assertObject(input.entry, 'entry')
-      const member = botProfileManager.addMemberFromRejected(input.botId, input.entry)
+      const member = await botProfileManager.addMemberFromRejected(input.botId, input.entry)
       if (!member) throw new Error('bot_not_found: Bot 不存在')
       const updated = botProfileManager.getById(input.botId)!
       notifyBotChanged('updated', input.botId)

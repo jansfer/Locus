@@ -3,6 +3,7 @@ import type { BotProfile } from '@proma/shared'
 import {
   FEISHU_REJECTION_NOTICE_COOLDOWN_MS,
   applyFeishuBotProfileBinding,
+  buildRejectionThrottleKey,
   decideFeishuBotAdmission,
   filterRejectedUsersForBot,
   getFeishuSwitchableSessions,
@@ -167,6 +168,14 @@ describe('飞书应用绑定 BotProfile 的准入判定', () => {
         senderOpenId: id,
       }).action).toBe('reject')
     }
+  })
+
+  test('Given 静默记录与拒绝通知冷却 key When 生成键 Then 二者前缀独立互不占用冷却窗口', () => {
+    const noticeKey = buildRejectionThrottleKey('notice', 'c1', 'ou_x', 'p1')
+    const recordKey = buildRejectionThrottleKey('record', 'c1', 'ou_x', 'p1')
+    expect(noticeKey).not.toBe(recordKey)
+    expect(noticeKey.startsWith('notice:')).toBe(true)
+    expect(recordKey.startsWith('record:')).toBe(true)
   })
 
   test('Given 拒绝通知冷却窗口 When 计算是否发送提示 Then 冷却期内不重复刷屏', () => {

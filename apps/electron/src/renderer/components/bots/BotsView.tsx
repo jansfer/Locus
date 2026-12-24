@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { useAtom, useAtomValue, useSetAtom } from 'jotai'
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { Bot as BotIcon, LayoutGrid, Loader2, Plus, Settings2 } from 'lucide-react'
 import type { BotProfile } from '@proma/shared'
 import { toast } from 'sonner'
@@ -31,6 +31,17 @@ export function BotsView(): React.ReactElement {
   const [activeTab, setActiveTab] = useAtom(activeBotTabAtom)
   const setNewBotOpen = useSetAtom(newBotDialogOpenAtom)
   const setAutomationForm = useSetAtom(automationFormAtom)
+  const store = useStore()
+
+  // 离开 schedule 标签、切换选中的 Bot 或卸载 BotsView 时，清理 Bot 来源的未保存表单草稿，避免串到全局规划页
+  React.useEffect(() => {
+    return () => {
+      const current = store.get(automationFormAtom)
+      if (current.open && current.draft?.botId) {
+        setAutomationForm({ open: false, draft: null })
+      }
+    }
+  }, [selectedBotId, activeTab, store, setAutomationForm])
   const automationFormOpen = useAtomValue(automationFormAtom).open
   const sessions = useAtomValue(agentSessionsAtom)
   const { openBotHomeChat, openBotDetail } = useBotNavigation()
@@ -102,7 +113,7 @@ export function BotsView(): React.ReactElement {
 
       {/* 右侧主区 */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {automationFormOpen && activeTab === 'schedule' ? (
+        {selectedBot && automationFormOpen && activeTab === 'schedule' ? (
           <AutomationFormView />
         ) : !loaded ? (
           <div className="flex flex-1 items-center justify-center">

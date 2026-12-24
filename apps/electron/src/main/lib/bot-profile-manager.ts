@@ -75,6 +75,8 @@ export interface BotProfileManagerDeps {
   stopSessionsByIds?: (sessionIds: readonly string[]) => Promise<void>
   /** 彻底删除会话（走标准墓碑 + 清理管线） */
   deleteSessionsByIds?: (sessionIds: readonly string[]) => Promise<void>
+  /** 彻底删除 Bot 目录前，把工作区内不属于该 botId 的会话迁移到普通工作区 */
+  relocateForeignSessionsFromWorkspace?: (workspaceId: string, botId: string) => Promise<void>
   /** 删除 Bot 后清理飞书绑定、暂停定时任务与修正全局默认工作区 */
   cleanupBotReferences?: (botId: string, homeWorkspaceId?: string) => Promise<void> | void
   /** 重命名 Bot 后同步专属 AgentWorkspace 显示名（best-effort） */
@@ -241,36 +243,26 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
 
     update(input: UpdateBotInput): Promise<BotProfile> {
       return runExclusive(async () => {
+        // 前置校验参数合法性（失败在改工作区目录前快速拒绝）
+        const initial = readFileData()
+        const target = initial.bots.find((b) => b.id === input.id)
+        if (!target) throw new Error(`bot_not_found: Bot 不存在（${input.id}）`)
+        applyBotUpdatePatch(target, input, initial.bots, now())
+
+        if (input.projectRootPath !== undefined) {
+          await deps.setWorkspaceProjectRoot(target.homeWorkspaceId, input.projectRootPath || null)
+        }
+
+        // await 之后重新读取最新快照并只合并本次 patch 字段，绝不回写旧快照覆盖并发头像/成员变更
         const data = readFileData()
         const idx = data.bots.findIndex((b) => b.id === input.id)
         if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${input.id}）`)
-        const current = data.bots[idx]!
-
-        const next: BotProfile = { ...current, members: [...current.members], updatedAt: now() }
-        if (input.name !== undefined) {
-          next.name = validateBotName(input.name, data.bots, current.id)
-        }
-        if (input.purpose !== undefined) next.purpose = validateBotPurpose(input.purpose)
-        if (input.avatar !== undefined) next.avatar = normalizeAvatar(input.avatar)
-        if (input.paused !== undefined) next.paused = Boolean(input.paused)
-        if (input.channelId !== undefined) next.channelId = input.channelId || undefined
-        if (input.modelId !== undefined) next.modelId = input.modelId || undefined
-        if (input.reasoningLevel !== undefined) next.reasoningLevel = input.reasoningLevel
-        if (input.permissionMode !== undefined) {
-          if (!PROMA_PERMISSION_MODES.includes(input.permissionMode)) throw new Error('bot_permission_invalid: 不支持的权限模式')
-          next.permissionMode = input.permissionMode
-        }
-        if (input.members !== undefined) next.members = sanitizeMembers(input.members)
-        if (input.sidebarOrder !== undefined) next.sidebarOrder = Math.max(0, Math.floor(input.sidebarOrder))
-
-        if (input.projectRootPath !== undefined) {
-          await deps.setWorkspaceProjectRoot(current.homeWorkspaceId, input.projectRootPath || null)
-        }
-
+        const prevName = data.bots[idx]!.name
+        const next = applyBotUpdatePatch(data.bots[idx]!, input, data.bots, now())
         data.bots[idx] = next
         writeFileData(data)
 
-        if (input.name !== undefined && next.name !== current.name) {
+        if (next.name !== prevName) {
           try {
             await deps.renameWorkspace?.(next.homeWorkspaceId, next.name)
           } catch (err) {
@@ -296,7 +288,8 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
         if (options?.deleteWorkspaceFiles) {
           const ws = deps.getWorkspace(target.homeWorkspaceId)
           if (ws) assertSafeBotWorkspace(ws, botId)
-          // 彻底删除：先走标准墓碑 + 清理管线删除会话，再删工作区目录与索引
+          // 先迁出工作区内不属于该 botId 的会话，再按 botId 删会话并删除工作区目录，保证不留悬空引用
+          if (ws) await deps.relocateForeignSessionsFromWorkspace?.(ws.id, botId)
           await deps.deleteSessionsByIds?.(botSessionIds)
           if (ws) deps.deleteWorkspace(ws.id)
         } else {
@@ -362,26 +355,28 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       writeTextFileAtomic(soulFilePath(ws), content)
     },
 
-    saveAvatarPng(botId: string, pngBytes: Uint8Array): BotProfile {
-      const data = readFileData()
-      const idx = data.bots.findIndex((b) => b.id === botId)
-      if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
-      const bot = data.bots[idx]!
-      const ws = resolveWorkspaceOrThrow(bot)
-      const rootDir = deps.workspaceRootResolver(ws.slug)
-      mkdirSync(rootDir, { recursive: true })
-      const target = join(rootDir, 'avatar.png')
-      const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
-      writeFileSync(tmp, pngBytes)
-      renameSync(tmp, target)
-      const updated: BotProfile = {
-        ...bot,
-        avatar: { kind: 'image', imageFile: 'avatar.png' },
-        updatedAt: now(),
-      }
-      data.bots[idx] = updated
-      writeFileData(data)
-      return { ...updated }
+    saveAvatarPng(botId: string, pngBytes: Uint8Array): Promise<BotProfile> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const idx = data.bots.findIndex((b) => b.id === botId)
+        if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
+        const bot = data.bots[idx]!
+        const ws = resolveWorkspaceOrThrow(bot)
+        const rootDir = deps.workspaceRootResolver(ws.slug)
+        mkdirSync(rootDir, { recursive: true })
+        const target = join(rootDir, 'avatar.png')
+        const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
+        writeFileSync(tmp, pngBytes)
+        renameSync(tmp, target)
+        const updated: BotProfile = {
+          ...bot,
+          avatar: { kind: 'image', imageFile: 'avatar.png' },
+          updatedAt: now(),
+        }
+        data.bots[idx] = updated
+        writeFileData(data)
+        return { ...updated }
+      })
     },
 
     getAvatarFilePath(botId: string): string | undefined {
@@ -400,69 +395,73 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       feishuBotId?: string
       feishuBotName?: string
       botProfileId?: string
-    }): void {
-      if (!input.externalUserId || input.externalUserId === 'unknown') return
-      const data = readFileData()
-      const nowMs = now()
-      const matches = (u: RejectedExternalUser): boolean =>
-        u.source === input.source
-        && u.externalUserId === input.externalUserId
-        && u.feishuBotId === input.feishuBotId
-        && u.botProfileId === input.botProfileId
-      const existingIdx = data.recentRejectedUsers.findIndex(matches)
-      let list = [...data.recentRejectedUsers]
-      if (existingIdx >= 0) {
-        const prev = list[existingIdx]!
-        list.splice(existingIdx, 1)
-        list.unshift({
-          ...prev,
-          ...(input.displayName ? { displayName: input.displayName } : {}),
-          ...(input.feishuBotName ? { feishuBotName: input.feishuBotName } : {}),
-          lastRejectedAt: nowMs,
-          rejectCount: prev.rejectCount + 1,
-        })
-      } else {
-        list.unshift({
-          source: input.source,
-          externalUserId: input.externalUserId,
-          ...(input.displayName ? { displayName: input.displayName } : {}),
-          ...(input.feishuBotId ? { feishuBotId: input.feishuBotId } : {}),
-          ...(input.feishuBotName ? { feishuBotName: input.feishuBotName } : {}),
-          ...(input.botProfileId ? { botProfileId: input.botProfileId } : {}),
-          lastRejectedAt: nowMs,
-          rejectCount: 1,
-        })
-      }
-      data.recentRejectedUsers = list.slice(0, REJECTED_USER_MAX)
-      writeFileData(data)
+    }): Promise<void> {
+      return runExclusive(async () => {
+        if (!input.externalUserId || input.externalUserId === 'unknown') return
+        const data = readFileData()
+        const nowMs = now()
+        const matches = (u: RejectedExternalUser): boolean =>
+          u.source === input.source
+          && u.externalUserId === input.externalUserId
+          && u.feishuBotId === input.feishuBotId
+          && u.botProfileId === input.botProfileId
+        const existingIdx = data.recentRejectedUsers.findIndex(matches)
+        let list = [...data.recentRejectedUsers]
+        if (existingIdx >= 0) {
+          const prev = list[existingIdx]!
+          list.splice(existingIdx, 1)
+          list.unshift({
+            ...prev,
+            ...(input.displayName ? { displayName: input.displayName } : {}),
+            ...(input.feishuBotName ? { feishuBotName: input.feishuBotName } : {}),
+            lastRejectedAt: nowMs,
+            rejectCount: prev.rejectCount + 1,
+          })
+        } else {
+          list.unshift({
+            source: input.source,
+            externalUserId: input.externalUserId,
+            ...(input.displayName ? { displayName: input.displayName } : {}),
+            ...(input.feishuBotId ? { feishuBotId: input.feishuBotId } : {}),
+            ...(input.feishuBotName ? { feishuBotName: input.feishuBotName } : {}),
+            ...(input.botProfileId ? { botProfileId: input.botProfileId } : {}),
+            lastRejectedAt: nowMs,
+            rejectCount: 1,
+          })
+        }
+        data.recentRejectedUsers = list.slice(0, REJECTED_USER_MAX)
+        writeFileData(data)
+      })
     },
 
     listRejectedExternalUsers(): RejectedExternalUser[] {
       return [...readFileData().recentRejectedUsers].sort((a, b) => b.lastRejectedAt - a.lastRejectedAt)
     },
 
-    addMemberFromRejected(botId: string, entry: RejectedExternalUser): BotMember | null {
-      const data = readFileData()
-      const idx = data.bots.findIndex((b) => b.id === botId)
-      if (idx === -1) return null
-      const bot = data.bots[idx]!
-      const candidate: BotMember = {
-        source: entry.source,
-        externalUserId: entry.externalUserId,
-        ...(entry.displayName ? { displayName: entry.displayName } : {}),
-        ...(entry.feishuBotId ? { externalWorkspaceId: entry.feishuBotId } : {}),
-      }
-      const members = sanitizeMembers([...bot.members, candidate])
-      const updated: BotProfile = { ...bot, members, updatedAt: now() }
-      data.bots[idx] = updated
-      data.recentRejectedUsers = data.recentRejectedUsers.filter((u) => !(
-        u.source === entry.source
-        && u.externalUserId === entry.externalUserId
-        && u.feishuBotId === entry.feishuBotId
-        && u.botProfileId === entry.botProfileId
-      ))
-      writeFileData(data)
-      return candidate
+    addMemberFromRejected(botId: string, entry: RejectedExternalUser): Promise<BotMember | null> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const idx = data.bots.findIndex((b) => b.id === botId)
+        if (idx === -1) return null
+        const bot = data.bots[idx]!
+        const candidate: BotMember = {
+          source: entry.source,
+          externalUserId: entry.externalUserId,
+          ...(entry.displayName ? { displayName: entry.displayName } : {}),
+          ...(entry.feishuBotId ? { externalWorkspaceId: entry.feishuBotId } : {}),
+        }
+        const members = sanitizeMembers([...bot.members, candidate])
+        const updated: BotProfile = { ...bot, members, updatedAt: now() }
+        data.bots[idx] = updated
+        data.recentRejectedUsers = data.recentRejectedUsers.filter((u) => !(
+          u.source === entry.source
+          && u.externalUserId === entry.externalUserId
+          && u.feishuBotId === entry.feishuBotId
+          && u.botProfileId === entry.botProfileId
+        ))
+        writeFileData(data)
+        return candidate
+      })
     },
 
     getHomePaths(botId: string): { soulPath: string; memoryDir: string; workspaceSlug: string } {
@@ -478,6 +477,30 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
 }
 
 export type BotProfileManager = ReturnType<typeof createBotProfileManager>
+
+/** 把 UpdateBotInput 中显式给出的字段合并到最新快照上（不触碰 input 未包含的字段） */
+function applyBotUpdatePatch(
+  current: BotProfile,
+  input: UpdateBotInput,
+  allBots: BotProfile[],
+  nowMs: number,
+): BotProfile {
+  const next: BotProfile = { ...current, members: [...current.members], updatedAt: nowMs }
+  if (input.name !== undefined) next.name = validateBotName(input.name, allBots, current.id)
+  if (input.purpose !== undefined) next.purpose = validateBotPurpose(input.purpose)
+  if (input.avatar !== undefined) next.avatar = normalizeAvatar(input.avatar)
+  if (input.paused !== undefined) next.paused = Boolean(input.paused)
+  if (input.channelId !== undefined) next.channelId = input.channelId || undefined
+  if (input.modelId !== undefined) next.modelId = input.modelId || undefined
+  if (input.reasoningLevel !== undefined) next.reasoningLevel = input.reasoningLevel
+  if (input.permissionMode !== undefined) {
+    if (!PROMA_PERMISSION_MODES.includes(input.permissionMode)) throw new Error('bot_permission_invalid: 不支持的权限模式')
+    next.permissionMode = input.permissionMode
+  }
+  if (input.members !== undefined) next.members = sanitizeMembers(input.members)
+  if (input.sidebarOrder !== undefined) next.sidebarOrder = Math.max(0, Math.floor(input.sidebarOrder))
+  return next
+}
 
 function assertSafeBotWorkspace(ws: BotWorkspacePort, expectedBotId: string): void {
   if (!ws.botId || ws.botId !== expectedBotId || !ws.slug.startsWith('bot-')) {

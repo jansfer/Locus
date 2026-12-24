@@ -476,7 +476,7 @@ import { getWeChatConfig } from './lib/wechat-config'
 import { wechatBridge } from './lib/wechat-bridge'
 import { registerBotIpcHandlers } from './lib/bot-ipc'
 import { botProfileManager } from './lib/bot-service'
-import { resolveAutomationBotCreateDefaults } from './lib/bot-automation-target'
+import { resolveAutomationBotCreateDefaults, resolveAutomationBotUpdateFields } from './lib/bot-automation-target'
 
 /** 已知编辑器应用名称白名单（macOS） */
 const KNOWN_EDITORS = [
@@ -6141,18 +6141,21 @@ export function registerIpcHandlers(): void {
       if (effectiveBotId && !botProfileManager.getById(effectiveBotId)) {
         throw new Error('所属 Bot 不存在')
       }
-      const effectiveInput = effectiveBotId
-        ? {
-            ...input,
-            botId: effectiveBotId,
-            ...resolveAutomationBotCreateDefaults(
-              { botId: effectiveBotId, workspaceId: input.workspaceId, channelId: input.channelId ?? existing.channelId },
-              botProfileManager.getById(effectiveBotId),
-            ),
-          }
-        : { ...input, botId: input.botId === '' ? undefined : input.botId }
-      // botId 被显式清空（''）时透传给 updateAutomation 清理
-      const automationUpdateInput = input.botId === '' ? { ...effectiveInput, botId: '' } : effectiveInput
+      // 复用纯函数拼装 Bot 字段：工作区强制锁定 Bot 专属工作区；未传 channelId 时回退 Bot 默认渠道
+      const botFields = resolveAutomationBotUpdateFields({
+        inputBotId: input.botId,
+        existingBotId: existing.botId,
+        inputWorkspaceId: input.workspaceId,
+        inputChannelId: input.channelId,
+        existingChannelId: existing.channelId,
+        bot: effectiveBotId ? botProfileManager.getById(effectiveBotId) : undefined,
+      })
+      // botId 被显式清空（''）时透传 '' 给 updateAutomation 清理
+      const automationUpdateInput = {
+        ...input,
+        ...botFields,
+        botId: input.botId === '' ? '' : botFields.botId,
+      }
       validateAutomationFields(automationUpdateInput)
       validateAutomationScheduleComplete(automationUpdateInput, existing)
       const a = updateAutomation(automationUpdateInput)

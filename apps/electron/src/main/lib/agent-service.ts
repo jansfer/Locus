@@ -52,7 +52,7 @@ import { AgentStreamForwarder } from './agent-stream-forwarder'
 import { AgentStreamRouteRegistry } from './agent-stream-route-registry'
 import { AgentQueueCoordinator } from './agent-queue-coordinator'
 import { isStaleActiveQueueError } from './agent-queue-routing'
-import { shouldStopBeforeAgentRun } from './agent-stop-policy'
+import { shouldStopBeforeAgentRun, stopSessionForArchiveWithDeps } from './agent-stop-policy'
 
 // ===== 实例创建 =====
 
@@ -570,11 +570,16 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
 }
 
 /**
- * 归档等非删除场景停止会话：中止当前运行与 adapter 会话但不写删除墓碑，
- * 也不写 stoppedBeforeRunSessions（避免后续用户手动恢复会话时首条消息被吞）。
+ * 归档等非删除场景停止会话：与 stopAgent 一致在 preflight / 队列派发窗口写入一次性
+ * stoppedBeforeRun 标志拦截随后启动的 run，同时不写永久删除墓碑（标志在 completeBeforeRun
+ * 消费一次即清除，用户后续手动恢复会话不受影响）。
  */
 export async function stopAgentForArchive(sessionId: string): Promise<void> {
-  await Promise.resolve(orchestrator.stop(sessionId, false))
+  await stopSessionForArchiveWithDeps(sessionId, {
+    isStarting: (id) => startingAgentSessions.has(id),
+    isDispatching: (id) => agentQueueCoordinator.isDispatching(id),
+    stop: (id, stopBeforeRun) => orchestrator.stop(id, stopBeforeRun),
+  })
 }
 
 setHeadlessAgentRunner(runAgentHeadless)

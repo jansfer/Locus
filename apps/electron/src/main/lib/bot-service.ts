@@ -27,6 +27,7 @@ import {
   createAgentSession,
   getAgentSessionMeta,
   listAgentSessions,
+  moveSessionToWorkspace,
   updateAgentSessionMeta,
 } from './agent-session-manager'
 import { watchAttachedDirectory } from './workspace-watcher'
@@ -44,6 +45,8 @@ import { getSettings, updateSettings } from './settings-service'
 export interface BotRuntimeHooks {
   /** 绑定关系变化后按最新配置重启或停止对应飞书 Bridge */
   restartOrStopFeishuApp?: (feishuBotId: string) => void
+  /** 会话被迁出 Bot 目录到普通工作区后同步其飞书 Bridge 绑定 */
+  syncFeishuWorkspaceForSession?: (sessionId: string, workspaceId: string) => void
   onBotsChanged?: (event: { type: 'created' | 'updated' | 'deleted'; botId: string }) => void
   onAutomationsChanged?: () => void
 }
@@ -126,6 +129,22 @@ export const botProfileManager = createBotProfileManager({
     await deleteSessionsWithStandardCleanup(sessionIds)
     removeBridgeBindingsForWorkspaceAndSessions(DELETED_SESSIONS_ONLY_WORKSPACE_ID, sessionIds)
   },
+  relocateForeignSessionsFromWorkspace: async (workspaceId, botId) => {
+    const foreign = listAgentSessions().filter((s) => s.workspaceId === workspaceId && s.botId !== botId)
+    if (foreign.length === 0) return
+    const fallbackId = resolveNonBotFallbackWorkspaceId(
+      listAgentWorkspaces().filter((w) => w.id !== workspaceId),
+      null,
+    )
+    if (!fallbackId) {
+      throw new Error('bot_workspace_no_fallback: 没有可用于迁移工作区内其他会话的普通项目，已中止彻底删除（未删任何数据）')
+    }
+    for (const s of foreign) {
+      // 普通会话迁入普通工作区符合迁移边界；若混入异常跨 Bot 会话，moveSessionToWorkspace 会在删任何数据前抛错中止
+      moveSessionToWorkspace(s.id, fallbackId)
+      runtimeHooks.syncFeishuWorkspaceForSession?.(s.id, fallbackId)
+    }
+  },
   cleanupBotReferences: (botId, homeWorkspaceId) => {
     // 暂停归属该 Bot 的定时任务（保留历史供查看）
     for (const a of listAutomations().filter((a) => a.botId === botId && a.active)) {
@@ -196,7 +215,7 @@ export async function uploadBotAvatar(
   } catch {
     throw new Error('bot_avatar_invalid: 图片解码失败或像素尺寸超限，请选择有效的图片文件')
   }
-  const updated = botProfileManager.saveAvatarPng(botId, png)
+  const updated = await botProfileManager.saveAvatarPng(botId, png)
   emitBotsChanged('updated', botId)
   return updated
 }

@@ -6,6 +6,7 @@ import {
   canReuseAutomationSessionForBot,
   resolveAutomationBotCreateDefaults,
   resolveAutomationBotRunTarget,
+  resolveAutomationBotUpdateFields,
 } from './bot-automation-target'
 
 describe('Automation 绑定 Bot 的运行目标解析', () => {
@@ -90,6 +91,52 @@ describe('Automation 绑定 Bot 的运行目标解析', () => {
     applyAutomationBotFields(target, { botId: '' })
     expect(target.botId).toBeUndefined()
     expect(target.lastSessionId).toBeUndefined()
+  })
+
+  test('Given Automation UPDATE 拼装 Bot 字段 When 未传或显式传 channelId Then 正确回退 Bot 默认渠道并强制锁定工作区', () => {
+    const bot = { homeWorkspaceId: 'ws-bot', channelId: 'ch-bot-default', paused: false }
+    // 已存在的 Bot 任务省略 botId 与 channelId：保留 botId，锁定工作区，渠道回退到 bot.channelId 而非 existing.channelId
+    expect(resolveAutomationBotUpdateFields({
+      inputBotId: undefined,
+      existingBotId: 'p1',
+      inputWorkspaceId: 'ws-should-be-ignored',
+      inputChannelId: undefined,
+      existingChannelId: 'ch-old-custom',
+      bot,
+    })).toEqual({ botId: 'p1', workspaceId: 'ws-bot', channelId: 'ch-bot-default' })
+
+    // 表单显式传了用户新选的 channelId：采用显式值
+    expect(resolveAutomationBotUpdateFields({
+      inputBotId: undefined,
+      existingBotId: 'p1',
+      inputWorkspaceId: 'ws-bot',
+      inputChannelId: 'ch-explicit',
+      existingChannelId: 'ch-old-custom',
+      bot,
+    })).toEqual({ botId: 'p1', workspaceId: 'ws-bot', channelId: 'ch-explicit' })
+
+    // 切换到另一个 Bot：用新 Bot 的默认渠道
+    expect(resolveAutomationBotUpdateFields({
+      inputBotId: 'p2',
+      existingBotId: 'p1',
+      inputWorkspaceId: undefined,
+      inputChannelId: undefined,
+      existingChannelId: 'ch-old',
+      bot: { homeWorkspaceId: 'ws-bot2', channelId: 'ch-bot2', paused: false },
+    })).toEqual({ botId: 'p2', workspaceId: 'ws-bot2', channelId: 'ch-bot2' })
+
+    // 显式清除 botId（''）：解除 Bot 归属
+    const cleared = resolveAutomationBotUpdateFields({
+      inputBotId: '',
+      existingBotId: 'p1',
+      inputWorkspaceId: 'ws-ordinary',
+      inputChannelId: 'ch-user',
+      existingChannelId: 'ch-old',
+      bot: undefined,
+    })
+    expect(cleared.botId).toBeUndefined()
+    expect(cleared.workspaceId).toBe('ws-ordinary')
+    expect(cleared.channelId).toBe('ch-user')
   })
 
   test('Given 调度器新建 Automation 会话 When 生成元数据补丁 Then Bot 任务带 botId 普通任务不带', () => {

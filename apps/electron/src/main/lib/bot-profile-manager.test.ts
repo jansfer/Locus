@@ -8,6 +8,7 @@ import {
   type BotProfileManagerDeps,
 } from './bot-profile-manager'
 import { isStarterBotSoul } from './bot-prompt-builder'
+import { writeJsonFileAtomic } from './safe-file'
 import { decideFeishuBotAdmission } from './feishu/bot-profile-routing'
 
 interface FakeSession {
@@ -39,6 +40,7 @@ function makeHarness() {
   const calls = {
     setWorkspaceProjectRoot: [] as Array<{ id: string; projectRootPath: string | null }>,
     cleanupBotReferences: [] as string[],
+    hardDeleteOrder: [] as string[],
     deletedWorkspaces: [] as string[],
     stoppedSessionIds: [] as string[],
     deletedSessionIds: [] as string[],
@@ -65,10 +67,20 @@ function makeHarness() {
     getWorkspace: (id) => workspaces.get(id),
     deleteWorkspace: (id) => {
       calls.deletedWorkspaces.push(id)
+      calls.hardDeleteOrder.push('deleteWorkspace')
       workspaces.delete(id)
     },
     setWorkspaceProjectRoot: async (id, projectRootPath) => {
       calls.setWorkspaceProjectRoot.push({ id, projectRootPath })
+      if (projectRootPath === 'D:/concurrent-external-write') {
+        await new Promise((r) => setTimeout(r, 10))
+        // 模拟 await 期间外部直接改了 bots.json（头像），测试 update 是否合并到最新快照
+        const raw = JSON.parse(readFileSync(join(tempDir, 'bots.json'), 'utf-8'))
+        raw.bots = raw.bots.map((b: { id: string }) => b.id === (idToBotId.get(id) ?? '')
+          ? { ...b, avatar: { kind: 'initials', color: '#123456' } }
+          : b)
+        writeJsonFileAtomic(join(tempDir, 'bots.json'), raw)
+      }
       const ws = workspaces.get(id)
       if (ws) {
         if (projectRootPath) ws.projectRootPath = projectRootPath
@@ -96,8 +108,17 @@ function makeHarness() {
       }
     },
     deleteSessionsByIds: async (ids) => {
+      calls.hardDeleteOrder.push('deleteSessions')
       calls.deletedSessionIds.push(...ids)
       for (const id of ids) sessions.delete(id)
+    },
+    relocateForeignSessionsFromWorkspace: async (workspaceId, botId) => {
+      calls.hardDeleteOrder.push('relocate')
+      for (const s of sessions.values()) {
+        if (s.workspaceId === workspaceId && s.botId !== botId) {
+          s.workspaceId = 'ws-ordinary-safe'
+        }
+      }
     },
     cleanupBotReferences: (botId) => {
       calls.cleanupBotReferences.push(botId)
@@ -105,6 +126,15 @@ function makeHarness() {
     renameWorkspace: (id, botName) => {
       calls.renamedWorkspaces.push({ id, botName })
     },
+  }
+
+  // 给 setWorkspaceProjectRoot 查找 workspace -> bot 映射用
+  const idToBotId = new Map<string, string>()
+  const origCreateWorkspace = deps.createWorkspace
+  deps.createWorkspace = async (input) => {
+    const ws = await origCreateWorkspace(input)
+    idToBotId.set(ws.id, input.botId)
+    return ws
   }
 
   const manager = createBotProfileManager(deps)
@@ -237,7 +267,7 @@ describe('SOUL 编辑与头像', () => {
     const { manager, workspaces } = makeHarness()
     const bot = await manager.create({ name: '头像测试' })
     const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])
-    const updated = manager.saveAvatarPng(bot.id, png)
+    const updated = await manager.saveAvatarPng(bot.id, png)
     expect(updated.avatar).toEqual({ kind: 'image', imageFile: 'avatar.png' })
     const wsSlug = workspaces.get(bot.homeWorkspaceId)!.slug
     const expectedPath = join(tempDir, 'agent-workspaces', wsSlug, 'avatar.png')
@@ -347,7 +377,7 @@ describe('删除 Bot 与外部用户拒绝记录', () => {
     await expect(manager.delete(bot.id, { deleteWorkspaceFiles: true })).rejects.toThrow('bot_workspace_unsafe')
   })
 
-  test('Given 请求彻底删除合法 Bot 目录 When delete Then 只删除 botId 匹配的会话并调用 deleteWorkspace 与引用清理', async () => {
+  test('Given 请求彻底删除合法 Bot 目录且工作区内混入非 botId 会话 When delete Then 先把外部会话迁走再按 botId 删会话删目录', async () => {
     const { manager, sessions, workspaces, calls } = makeHarness()
     const bot = await manager.create({ name: '小研' })
     const { sessionId } = await manager.ensureHomeChat(bot.id)
@@ -355,18 +385,50 @@ describe('删除 Bot 与外部用户拒绝记录', () => {
 
     await manager.delete(bot.id, { deleteWorkspaceFiles: true })
     expect(calls.deletedSessionIds).toEqual([sessionId])
-    expect(sessions.has('s-nonbot-same-ws')).toBe(true)
+    expect(sessions.get('s-nonbot-same-ws')?.workspaceId).toBe('ws-ordinary-safe')
     expect(calls.deletedWorkspaces).toEqual([bot.homeWorkspaceId])
+    expect(calls.hardDeleteOrder.indexOf('relocate')).toBeLessThan(calls.hardDeleteOrder.indexOf('deleteWorkspace'))
+    expect(calls.hardDeleteOrder.indexOf('deleteSessions')).toBeLessThan(calls.hardDeleteOrder.indexOf('deleteWorkspace'))
     expect(workspaces.has(bot.homeWorkspaceId)).toBe(false)
+  })
+
+  test('Given 并发执行 update(projectRootPath) 与 saveAvatarPng / recordRejectedExternalUser When Promise.all Then 不丢头像或拒绝记录', async () => {
+    const { manager } = makeHarness()
+    const bot = await manager.create({ name: '并发合并' })
+    const png = Uint8Array.from([137, 80, 78, 71])
+
+    await Promise.all([
+      manager.update({ id: bot.id, purpose: '并发期间改职责', projectRootPath: 'D:/concurrent-dir' }),
+      manager.saveAvatarPng(bot.id, png),
+      manager.recordRejectedExternalUser({
+        source: 'feishu', externalUserId: 'ou_conc', displayName: '并发用户', botProfileId: bot.id,
+      }),
+    ])
+
+    const finalBot = manager.getById(bot.id)!
+    expect(finalBot.purpose).toBe('并发期间改职责')
+    expect(finalBot.avatar.kind).toBe('image')
+    const rejected = manager.listRejectedExternalUsers()
+    expect(rejected.some((r) => r.externalUserId === 'ou_conc' && r.botProfileId === bot.id)).toBe(true)
+  })
+
+  test('Given update 在 projectRootPath await 期间 bots.json 被外部改过头像 When await 返回 Then 基于最新快照合并 patch 不覆盖外部头像', async () => {
+    const { manager } = makeHarness()
+    const bot = await manager.create({ name: '外部并发' })
+    await manager.update({ id: bot.id, purpose: '更新目的并换目录', projectRootPath: 'D:/concurrent-external-write' })
+
+    const finalBot = manager.getById(bot.id)!
+    expect(finalBot.purpose).toBe('更新目的并换目录')
+    expect(finalBot.avatar).toEqual({ kind: 'initials', color: '#123456' })
   })
 
   test('Given 同一个被拒飞书用户连续被拒绝 When 记录拒绝 Then 去重合并计数并按 botProfileId 区分归属、一键加白幂等', async () => {
     const { manager } = makeHarness()
     const bot = await manager.create({ name: '待加白' })
-    manager.recordRejectedExternalUser({
+    await manager.recordRejectedExternalUser({
       source: 'feishu', externalUserId: 'ou_abc', displayName: '张三', feishuBotId: 'fs-a', feishuBotName: '飞书小研', botProfileId: bot.id,
     })
-    manager.recordRejectedExternalUser({
+    await manager.recordRejectedExternalUser({
       source: 'feishu', externalUserId: 'ou_abc', displayName: '张三（研发）', feishuBotId: 'fs-a', botProfileId: bot.id,
     })
     const list = manager.listRejectedExternalUsers()
@@ -375,14 +437,14 @@ describe('删除 Bot 与外部用户拒绝记录', () => {
     expect(list[0]?.botProfileId).toBe(bot.id)
     expect(list[0]?.displayName).toBe('张三（研发）')
 
-    expect(manager.addMemberFromRejected('profile-x', list[0]!)).toBeNull()
+    expect(await manager.addMemberFromRejected('profile-x', list[0]!)).toBeNull()
 
-    const m = manager.addMemberFromRejected(bot.id, list[0]!)
+    const m = await manager.addMemberFromRejected(bot.id, list[0]!)
     expect(m?.externalUserId).toBe('ou_abc')
     expect(m?.source).toBe('feishu')
     expect(m?.externalWorkspaceId).toBe('fs-a')
     expect(manager.getById(bot.id)?.members).toHaveLength(1)
-    manager.addMemberFromRejected(bot.id, list[0]!)
+    await manager.addMemberFromRejected(bot.id, list[0]!)
     expect(manager.getById(bot.id)?.members).toHaveLength(1)
     expect(manager.listRejectedExternalUsers()).toHaveLength(0)
   })

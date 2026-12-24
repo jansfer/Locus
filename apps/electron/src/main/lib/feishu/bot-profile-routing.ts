@@ -36,6 +36,16 @@ export function decideFeishuBotAdmission(input: {
 }
 
 /** 冷却期内对同一用户只发一次拒绝提示，避免群聊刷屏 */
+/** 静默记录与被拒绝提示分开的冷却 key，避免静默拦截占用拒绝提示的发送配额 */
+export function buildRejectionThrottleKey(
+  kind: 'notice' | 'record',
+  chatId: string,
+  senderOpenId: string,
+  botProfileId?: string,
+): string {
+  return `${kind}:${botProfileId ?? 'none'}:${chatId}:${senderOpenId}`
+}
+
 export function shouldSendFeishuRejectionNotice(
   lastNotifiedAtMs: number | undefined,
   nowMs: number,

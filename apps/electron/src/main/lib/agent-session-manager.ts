@@ -44,7 +44,7 @@ import type {
   AgentActiveWorktree,
   SessionWorkbenchLayout,
 } from '@proma/shared'
-import { migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
+import { assertSessionWorkspaceMoveAllowed, migratePermissionMode, mergeSkillActivations, findBestSearchMatch, insertTopSearchResult } from '@proma/shared'
 import { getConversationMessages } from './conversation-manager'
 // 旧格式 → SDKMessage 的转换逻辑下沉到 @proma/session-core 作为唯一真源，避免主进程与渲染层各存一份。
 import { convertLegacyMessage } from '@proma/session-core'
@@ -764,6 +764,9 @@ export function moveSessionToWorkspace(sessionId: string, targetWorkspaceId: str
   if (!targetWs) {
     throw new Error(`目标项目不存在: ${targetWorkspaceId}`)
   }
+
+  // Bot 边界：普通会话不得迁入 Bot 专属工作区，Bot 会话不得迁出所属 Bot 工作区
+  assertSessionWorkspaceMoveAllowed(session.botId, targetWs.botId)
 
   const sessionTreeIds = collectSessionTreeIds(index.sessions, sessionId)
   const sessionsToMove = index.sessions.filter((item) => sessionTreeIds.has(item.id) && item.workspaceId !== targetWorkspaceId)

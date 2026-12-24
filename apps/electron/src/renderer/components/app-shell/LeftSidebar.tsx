@@ -2606,7 +2606,7 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       onOpenChange={(open) => { if (!open) setMoveTargetId(null) }}
       sessionId={moveTargetId ?? ''}
       sourceWorkspaceId={moveSourceWorkspaceId ?? undefined}
-      workspaces={workspaces}
+      workspaces={workspaces.filter((ws) => !ws.botId)}
       onMoved={handleSessionMoved}
     />
   )

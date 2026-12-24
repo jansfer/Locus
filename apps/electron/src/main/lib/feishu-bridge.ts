@@ -44,6 +44,7 @@ import {
 } from './agent-session-manager'
 import { botProfileManager } from './bot-service'
 import {
+  buildRejectionThrottleKey,
   decideFeishuBotAdmission,
   getFeishuSwitchableSessions,
   isFeishuSessionAllowedForBot,
@@ -1966,7 +1967,7 @@ class FeishuBridge {
       : undefined
   }
 
-  /** 非白名单或 Bot 暂停时：先过 10 分钟冷却节流，冷却外才查用户名、写盘并发送固定拒绝提示 */
+  /** 非白名单或 Bot 暂停时：静默记录与拒绝提示使用各自独立的节流 key，互不占用对方配额 */
   private async rejectBotInbound(
     chatId: string,
     senderOpenId: string,
@@ -1974,33 +1975,44 @@ class FeishuBridge {
     sendNotice = true,
   ): Promise<void> {
     const now = Date.now()
-    const key = `reject:${chatId}:${senderOpenId}:${reason}`
-    if (!shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(key), now)) return
-    this.lastRejectionNoticeAt.set(key, now)
+    const botProfileId = this.botConfig.botProfileId
 
     if (!sendNotice) {
+      // 静默拦截（群未 @ 且未绑定）：独立 record 节流 key，不写 notice 冷却
       if (reason === 'not-allowed' && senderOpenId && senderOpenId !== 'unknown') {
-        botProfileManager.recordRejectedExternalUser({
-          source: 'feishu',
-          externalUserId: senderOpenId,
-          feishuBotId: this.botConfig.id,
-          feishuBotName: this.botConfig.name,
-          ...(this.botConfig.botProfileId ? { botProfileId: this.botConfig.botProfileId } : {}),
-        })
+        const recordKey = buildRejectionThrottleKey('record', chatId, senderOpenId, botProfileId)
+        if (!shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(recordKey), now)) return
+        try {
+          await botProfileManager.recordRejectedExternalUser({
+            source: 'feishu',
+            externalUserId: senderOpenId,
+            feishuBotId: this.botConfig.id,
+            feishuBotName: this.botConfig.name,
+            ...(botProfileId ? { botProfileId } : {}),
+          })
+          this.lastRejectionNoticeAt.set(recordKey, now)
+        } catch (error) {
+          console.warn('[飞书 Bridge] 静默记录被拒用户失败:', redactSensitiveLogValue(error))
+        }
       }
       return
     }
 
+    // 发送拒绝提示：独立 notice 节流 key；通过后查用户名并 await 写入被拒记录（补齐静默记录缺的 displayName）
+    const noticeKey = buildRejectionThrottleKey('notice', chatId, senderOpenId, botProfileId)
+    if (!shouldSendFeishuRejectionNotice(this.lastRejectionNoticeAt.get(noticeKey), now)) return
+    this.lastRejectionNoticeAt.set(noticeKey, now)
+
     if (reason === 'not-allowed' && senderOpenId && senderOpenId !== 'unknown') {
       try {
         const name = await this.getUserName(senderOpenId)
-        botProfileManager.recordRejectedExternalUser({
+        await botProfileManager.recordRejectedExternalUser({
           source: 'feishu',
           externalUserId: senderOpenId,
           ...(name && name !== senderOpenId.slice(0, 8) ? { displayName: name } : {}),
           feishuBotId: this.botConfig.id,
           feishuBotName: this.botConfig.name,
-          ...(this.botConfig.botProfileId ? { botProfileId: this.botConfig.botProfileId } : {}),
+          ...(botProfileId ? { botProfileId } : {}),
         })
       } catch (error) {
         console.warn('[飞书 Bridge] 记录被拒外部用户失败:', redactSensitiveLogValue(error))

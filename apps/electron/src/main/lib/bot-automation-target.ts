@@ -70,6 +70,33 @@ export function applyAutomationBotFields(
   }
 }
 
+/**
+ * Automation UPDATE 时的 Bot 字段拼装规则：
+ * - botId 未传沿用 existingBotId，传 '' 表示清除归属；
+ * - 有 Bot 归属时 workspaceId 强制为 bot.homeWorkspaceId；
+ * - channelId 显式传入则用显式值，未传时回退 bot.channelId（再退 existing.channelId），不回退旧会话渠道。
+ */
+export function resolveAutomationBotUpdateFields(input: {
+  inputBotId?: string
+  existingBotId?: string
+  inputWorkspaceId?: string
+  inputChannelId?: string
+  existingChannelId: string
+  bot?: Pick<AutomationBotProfileShape, 'homeWorkspaceId' | 'channelId' | 'paused'> | null
+}): { botId?: string; workspaceId?: string; channelId?: string } {
+  const effectiveBotId = input.inputBotId !== undefined
+    ? input.inputBotId || undefined
+    : input.existingBotId
+  if (!effectiveBotId) {
+    return { workspaceId: input.inputWorkspaceId, channelId: input.inputChannelId }
+  }
+  return {
+    botId: effectiveBotId,
+    workspaceId: input.bot ? input.bot.homeWorkspaceId : input.inputWorkspaceId,
+    channelId: input.inputChannelId ?? input.bot?.channelId ?? input.existingChannelId,
+  }
+}
+
 /** 调度器新建 Automation 会话时写入的元数据补丁（绑定 Bot 时打上 botId） */
 export function buildAutomationSessionMetaPatch(
   automationId: string,

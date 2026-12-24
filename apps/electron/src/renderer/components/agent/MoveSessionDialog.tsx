@@ -45,9 +45,9 @@ export function MoveSessionDialog({
   const [selectedWorkspaceId, setSelectedWorkspaceId] = React.useState<string>('')
   const [moving, setMoving] = React.useState(false)
 
-  // 过滤掉会话已属的工作区
+  // 过滤掉会话已属的工作区与 Bot 专属工作区（Bot 专属工作区不能迁入普通会话）
   const availableWorkspaces = React.useMemo(
-    () => workspaces.filter((ws) => ws.id !== sourceWorkspaceId),
+    () => workspaces.filter((ws) => ws.id !== sourceWorkspaceId && !ws.botId),
     [workspaces, sourceWorkspaceId]
   )
 

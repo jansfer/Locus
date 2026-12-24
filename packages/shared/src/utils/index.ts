@@ -67,6 +67,7 @@ export {
 } from './thinking-signature-error'
 export { normalizePathForCompare } from './normalize-path'
 export {
+  assertSessionWorkspaceMoveAllowed,
   resolveNonBotFallbackWorkspaceId,
   resolveSyncableGlobalWorkspaceId,
 } from './workspace-guard'

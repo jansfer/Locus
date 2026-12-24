@@ -28,6 +28,24 @@ export function resolveSyncableGlobalWorkspaceId(
   return session.workspaceId
 }
 
+/**
+ * 会话迁移工作区的 Bot 边界校验：
+ * - 普通会话（无 botId）不能迁入带 botId 的 Bot 专属工作区；
+ * - Bot 会话只能留在其所属 Bot（workspace.botId === session.botId）的专属工作区。
+ * 失败抛出稳定错误码开头的 Error。
+ */
+export function assertSessionWorkspaceMoveAllowed(
+  sessionBotId: string | undefined,
+  targetWorkspaceBotId: string | undefined,
+): void {
+  if (!sessionBotId && targetWorkspaceBotId) {
+    throw new Error('session_move_bot_workspace_forbidden: 普通会话不能迁入 Bot 专属工作区')
+  }
+  if (sessionBotId && sessionBotId !== targetWorkspaceBotId) {
+    throw new Error('session_move_bot_mismatch: Bot 会话不能迁出所属 Bot 的工作区')
+  }
+}
+
 /** 选择回退的非 Bot 普通活跃项目（优先 preferredId，其次 slug='default'，再第一个活跃普通项目） */
 export function resolveNonBotFallbackWorkspaceId(
   workspaces: readonly WorkspaceBotRef[],
