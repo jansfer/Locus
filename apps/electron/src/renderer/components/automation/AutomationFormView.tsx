@@ -1102,7 +1102,8 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
             ) : (
               <Select
                 value={form.workspaceId ?? ''}
-                onValueChange={(v) => update({ workspaceId: v })}
+                disabled={Boolean(form.botId)}
+                onValueChange={(v) => { if (!form.botId) update({ workspaceId: v }) }}
               >
                 <SelectTrigger><SelectValue placeholder={t('automation.ui.chooseWorkspacePlaceholder')} /></SelectTrigger>
                 <SelectContent>
@@ -1119,6 +1120,11 @@ export function AutomationFormView({ embedded = false }: { embedded?: boolean } 
                   ))}
                 </SelectContent>
               </Select>
+            )}
+            {form.botId && (
+              <span className="text-xs text-muted-foreground leading-relaxed">
+                {t('bots.schedule.workspaceLockedHint')}
+              </span>
             )}
           </div>
 

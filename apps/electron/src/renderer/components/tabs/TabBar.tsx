@@ -10,6 +10,7 @@
 
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import { HelpCircle, Keyboard, Globe, PanelRight } from 'lucide-react'
 import {
   tabsAtom,
@@ -135,10 +136,11 @@ export function TabBar(): React.ReactElement {
       })
 
       const session = agentSessions.find((s) => s.id === tab.sessionId)
-      if (session?.workspaceId) {
-        setCurrentAgentWorkspaceId(session.workspaceId)
+      const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(session, agentWorkspaces)
+      if (syncWorkspaceId) {
+        setCurrentAgentWorkspaceId(syncWorkspaceId)
         window.electronAPI.updateSettings({
-          agentWorkspaceId: session.workspaceId,
+          agentWorkspaceId: syncWorkspaceId,
         }).catch(console.error)
       }
     }

@@ -70,6 +70,7 @@ export const bots = {
     newAutomation: 'New schedule',
     empty: 'No schedules for this bot yet. Add a recurring job and its results will appear in run sessions.',
     pausedByBot: 'This bot is paused, so enabled schedules will be skipped.',
+    workspaceLockedHint: 'Bot schedules always run in the bot workspace; workspace cannot be changed.',
     pausedStatus: 'Paused',
     activeStatus: 'Active',
     draftStatus: 'Incomplete',

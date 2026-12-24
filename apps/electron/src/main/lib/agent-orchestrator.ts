@@ -84,6 +84,7 @@ import { claimWorkspaceMemoryRefreshOpportunity } from './agent-memory-refresh-s
 import { browserController } from './browser-controller'
 import { resolveRuntimeAdditionalDirectories } from './agent-orchestrator-vault-access'
 import { botProfileManager, buildBotSystemPromptSection } from './bot-service'
+import { joinBotSystemPromptSections } from './bot-prompt-builder'
 
 // ===== 类型定义 =====
 
@@ -1239,7 +1240,15 @@ export class AgentOrchestrator {
           (request: ExitPlanModeRequest) => {
             this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'exit_plan_mode_request', request } })
           },
-          { planDirectory: sessionPlanDirectory },
+          {
+            planDirectory: sessionPlanDirectory,
+            onCancelled: (sid: string, reqId: string) => {
+              this.eventBus.emit(sid, {
+                kind: 'proma_event',
+                event: { type: 'exit_plan_mode_resolved', requestId: reqId },
+              })
+            },
+          },
         )
       }
 
@@ -1401,6 +1410,14 @@ export class AgentOrchestrator {
             sessionId, input, options.signal,
             (request: AskUserRequest) => {
               this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'ask_user_request', request } })
+            },
+            {
+              onCancelled: (sid: string, reqId: string) => {
+                this.eventBus.emit(sid, {
+                  kind: 'proma_event',
+                  event: { type: 'ask_user_resolved', requestId: reqId },
+                })
+              },
             },
           )
         }
@@ -1667,7 +1684,11 @@ export class AgentOrchestrator {
         ...(maxTurns != null && { maxTurns }),
         permissionMode: initialPermissionMode,
         canUseTool,
-        systemPrompt: systemPromptAppend + botSystemPromptSection + buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories),
+        systemPrompt: joinBotSystemPromptSections(
+          systemPromptAppend,
+          botSystemPromptSection,
+          buildPiAdditionalDirectoriesPrompt(allAdditionalDirectories),
+        ),
         ...(instructionFiles.length > 0 && { projectInstructionFiles: instructionFiles }),
         ...(projectInstructions && {
           projectInstructionScope: {

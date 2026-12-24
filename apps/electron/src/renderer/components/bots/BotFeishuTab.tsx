@@ -7,6 +7,7 @@ import type {
   FeishuBotConfig,
   RejectedExternalUser,
 } from '@proma/shared'
+import { filterRejectedUsersForBot } from '@proma/shared'
 import { useT, formatDate } from '@/i18n'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -87,6 +88,7 @@ export function BotFeishuTab({ bot }: { bot: BotProfile }): React.ReactElement {
 
   const feishuMembers = bot.members.filter((m) => m.source === 'feishu')
   const boundApps = feishuApps.filter((b) => b.botProfileId === bot.id)
+  const visibleRejected = filterRejectedUsersForBot(rejected, bot.id, boundApps.map((a) => a.id))
 
   const addMember = async (m: { source: 'feishu'; externalUserId: string; displayName?: string; externalWorkspaceId?: string }): Promise<void> => {
     setMemberBusy(true)
@@ -298,11 +300,11 @@ export function BotFeishuTab({ bot }: { bot: BotProfile }): React.ReactElement {
           </Button>
         </div>
         <p className="text-xs text-muted-foreground leading-relaxed">{t('bots.feishu.rejectedDesc')}</p>
-        {rejected.length === 0 ? (
+        {visibleRejected.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t('bots.feishu.rejectedEmpty')}</p>
         ) : (
           <div className="space-y-1.5">
-            {rejected.map((entry) => {
+            {visibleRejected.map((entry) => {
               const alreadyAdded = feishuMembers.some(
                 (m) => m.externalUserId === entry.externalUserId && (!entry.feishuBotId || !m.externalWorkspaceId || m.externalWorkspaceId === entry.feishuBotId),
               )

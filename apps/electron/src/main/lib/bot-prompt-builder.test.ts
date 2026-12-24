@@ -8,6 +8,7 @@ import {
   buildStarterBotSoul,
   isStarterBotSoul,
   truncateBotMemoryIndex,
+  joinBotSystemPromptSections,
   SOUL_STARTER_MARKER,
 } from './bot-prompt-builder'
 
@@ -87,6 +88,29 @@ describe('Bot 系统提示词构建', () => {
     })
     expect(starterOnFeishu).not.toContain('<locus-bot-onboarding>')
     expect(starterOnFeishu).toContain('飞书')
+  })
+
+  test('Given SOUL 超长（超过 32k） When 构建提示词 Then 截断并附完整文件绝对路径提示', () => {
+    const hugeSoul = '# 角色\n\n' + '长'.repeat(40_000)
+    const prompt = buildBotContextPrompt({
+      name: '小研',
+      purpose: '',
+      soul: hugeSoul,
+      soulPath: '/w/full/SOUL.md',
+      memoryDir: '/w/memory',
+      memoryIndex: null,
+      place: 'desktop',
+      isHomeOrDesktopSession: false,
+    })
+    expect(prompt).toContain('/w/full/SOUL.md')
+    expect(prompt).toContain('已截断')
+    expect(prompt.length).toBeLessThan(36_000)
+  })
+
+  test('Given 拼接系统提示词各段 When 调用拼接函数 Then 段间统一空行不粘连且空段不产生多余空行', () => {
+    expect(joinBotSystemPromptSections('基础提示词', '\n## Bot 人格\n内容', '附加目录提示')).toBe('基础提示词\n\n## Bot 人格\n内容\n\n附加目录提示')
+    expect(joinBotSystemPromptSections('基础提示词', '', '附加目录提示')).toBe('基础提示词\n\n附加目录提示')
+    expect(joinBotSystemPromptSections('基础提示词', 'Bot 段', '')).toBe('基础提示词\n\nBot 段')
   })
 
   test('Given 记忆超长 When 构建提示词 Then 输出包含截断提示且不超过字符上限过多', () => {

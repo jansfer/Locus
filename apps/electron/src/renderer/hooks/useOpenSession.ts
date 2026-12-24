@@ -7,6 +7,7 @@
 
 import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import {
   tabsAtom,
   activeTabIdAtom,
@@ -23,6 +24,7 @@ import { currentConversationIdAtom } from '@/atoms/chat-atoms'
 import {
   currentAgentSessionIdAtom,
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
 } from '@/atoms/agent-atoms'
@@ -97,10 +99,12 @@ export function useOpenSession(): OpenSessionFn {
 
         // 同步 workspaceId，确保与 TabBar 切换行为一致
         const session = agentSessions.find((s) => s.id === sessionId)
-        if (session?.workspaceId) {
-          setCurrentAgentWorkspaceId(session.workspaceId)
+        // Bot 会话不污染全局当前项目与 settings.agentWorkspaceId
+        const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(session, store.get(agentWorkspacesAtom))
+        if (syncWorkspaceId) {
+          setCurrentAgentWorkspaceId(syncWorkspaceId)
           window.electronAPI.updateSettings({
-            agentWorkspaceId: session.workspaceId,
+            agentWorkspaceId: syncWorkspaceId,
           }).catch(console.error)
         }
       } else {

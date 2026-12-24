@@ -1,5 +1,6 @@
 import * as React from 'react'
-import { useAtomValue, useSetAtom } from 'jotai'
+import { useAtomValue, useSetAtom, useStore } from 'jotai'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import { FolderOpen, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BotAvatar, BotProfile } from '@proma/shared'
@@ -20,7 +21,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { ModelSelector } from '@/components/chat/ModelSelector'
-import { agentSessionsAtom, agentWorkspacesAtom } from '@/atoms/agent-atoms'
+import { agentSessionsAtom, agentWorkspacesAtom, currentAgentWorkspaceIdAtom } from '@/atoms/agent-atoms'
 import { botsAtom, selectedBotIdAtom } from '@/atoms/bot-atoms'
 import { translateBotError } from '@/lib/bot-error'
 import { BotAvatarPicker, type PendingAvatarImage } from './BotAvatarPicker'
@@ -30,7 +31,9 @@ export function BotGeneralSettingsTab({ bot }: { bot: BotProfile }): React.React
   const setBots = useSetAtom(botsAtom)
   const setAgentWorkspaces = useSetAtom(agentWorkspacesAtom)
   const setAgentSessions = useSetAtom(agentSessionsAtom)
+  const setCurrentWorkspaceId = useSetAtom(currentAgentWorkspaceIdAtom)
   const setSelectedBotId = useSetAtom(selectedBotIdAtom)
+  const store = useStore()
   const workspaces = useAtomValue(agentWorkspacesAtom)
   const homeWorkspace = workspaces.find((w) => w.id === bot.homeWorkspaceId)
 
@@ -147,7 +150,14 @@ export function BotGeneralSettingsTab({ bot }: { bot: BotProfile }): React.React
       await window.electronAPI.deleteBot({ id: bot.id, deleteWorkspaceFiles: deleteFiles })
       setDeleteOpen(false)
       setSelectedBotId(null)
-      await refreshWorkspaces()
+      const remaining = await window.electronAPI.listAgentWorkspaces()
+      setAgentWorkspaces(remaining)
+      // 若当前全局项目指向刚删除的 Bot 工作区，回退到普通默认项目并持久化
+      if (store.get(currentAgentWorkspaceIdAtom) === bot.homeWorkspaceId) {
+        const fallbackId = resolveNonBotFallbackWorkspaceId(remaining, null)
+        setCurrentWorkspaceId(fallbackId)
+        await window.electronAPI.updateSettings({ agentWorkspaceId: fallbackId ?? undefined }).catch(console.error)
+      }
       setAgentSessions(await window.electronAPI.listAgentSessions())
     } catch (err) {
       toast.error(translateBotError(err, t))

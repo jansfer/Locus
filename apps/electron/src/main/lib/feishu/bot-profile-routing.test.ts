@@ -4,8 +4,13 @@ import {
   FEISHU_REJECTION_NOTICE_COOLDOWN_MS,
   applyFeishuBotProfileBinding,
   decideFeishuBotAdmission,
+  filterRejectedUsersForBot,
+  getFeishuSwitchableSessions,
   isFeishuSessionAllowedForBot,
   resolveBotFeishuSessionDefaults,
+  resolveFeishuSwitchModelId,
+  resolveFeishuSwitchTarget,
+  shouldBypassGroupMentionForBotInteraction,
   shouldSendFeishuRejectionNotice,
 } from './bot-profile-routing'
 
@@ -28,6 +33,75 @@ function makeBot(overrides: Partial<BotProfile> = {}): BotProfile {
     ...overrides,
   }
 }
+
+describe('飞书 Bot 群门禁与切换/拦截辅助规则', () => {
+  test('Given 群消息未 @ When 计算是否因审批或命令旁路 mention 门禁 Then 仅 Bot 模式的 pending 文本或斜杠命令旁路', () => {
+    // 普通非 Bot 桥接绝不旁路
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: false, chatType: 'group', messageType: 'text', quickText: '/stop', hasPendingForChat: false,
+    })).toBe(false)
+    // Bot 模式 + 无 pending + 普通文本（未 @）→ 不旁路
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: true, chatType: 'group', messageType: 'text', quickText: '同意', hasPendingForChat: false,
+    })).toBe(false)
+    // Bot 模式 + pending + 回复文本 → 旁路进入 pending 处理
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: true, chatType: 'group', messageType: 'text', quickText: '同意', hasPendingForChat: true,
+    })).toBe(true)
+    // Bot 模式 + /stop（无论是否有 pending）→ 旁路保证能停止挂起 run
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: true, chatType: 'group', messageType: 'text', quickText: '/stop', hasPendingForChat: false,
+    })).toBe(true)
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: true, chatType: 'group', messageType: 'text', quickText: '/approve', hasPendingForChat: true,
+    })).toBe(true)
+    // 图片消息不旁路
+    expect(shouldBypassGroupMentionForBotInteraction({
+      isBotBoundBridge: true, chatType: 'group', messageType: 'image', quickText: '', hasPendingForChat: true,
+    })).toBe(false)
+  })
+
+  test('Given /list 与 /switch 会话源 When Bot 绑定 Then 使用同一过滤列表使序号一致，且仅同 Bot 内匹配', () => {
+    const all = [
+      { id: 's-ordinary-1', workspaceId: 'ws-ordinary' },
+      { id: 's-bot-1', workspaceId: 'ws-bot' },
+      { id: 's-ordinary-2', workspaceId: 'ws-ordinary' },
+      { id: 's-bot-2', workspaceId: 'ws-bot' },
+    ]
+    const bot = { id: 'p1', homeWorkspaceId: 'ws-bot' }
+    const list = getFeishuSwitchableSessions(all, bot)
+    expect(list.map((s) => s.id)).toEqual(['s-bot-1', 's-bot-2'])
+    expect(resolveFeishuSwitchTarget(all, bot, '1')?.id).toBe('s-bot-1')
+    expect(resolveFeishuSwitchTarget(all, bot, '2')?.id).toBe('s-bot-2')
+    expect(resolveFeishuSwitchTarget(all, bot, '3')).toBeUndefined()
+    expect(resolveFeishuSwitchTarget(all, bot, 's-bot-2')?.id).toBe('s-bot-2')
+    // 未绑定 Bot 时保持全量列表
+    expect(getFeishuSwitchableSessions(all, undefined)).toHaveLength(4)
+    expect(resolveFeishuSwitchTarget(all, undefined, '1')?.id).toBe('s-ordinary-1')
+  })
+
+  test('Given 切换会话时解析模型与拒绝用户归属 When Bot 绑定 Then 优先 bot.modelId 且被拒记录按 botProfileId 过滤', () => {
+    expect(resolveFeishuSwitchModelId({
+      botBound: true, botModelId: 'bot-m', matchModelId: 'match-m', feishuDefaultModelId: 'fs-m', appDefaultModelId: 'app-m',
+    })).toBe('bot-m')
+    expect(resolveFeishuSwitchModelId({
+      botBound: true, matchModelId: 'match-m', feishuDefaultModelId: 'fs-m', appDefaultModelId: 'app-m',
+    })).toBe('match-m')
+    expect(resolveFeishuSwitchModelId({
+      botBound: false, botModelId: 'bot-m', matchModelId: 'match-m', feishuDefaultModelId: 'fs-m', appDefaultModelId: 'app-m',
+    })).toBe('fs-m')
+
+    const users = [
+      { source: 'feishu' as const, externalUserId: 'ou_1', lastRejectedAt: 2, rejectCount: 1, botProfileId: 'p1' },
+      { source: 'feishu' as const, externalUserId: 'ou_2', lastRejectedAt: 3, rejectCount: 1, botProfileId: 'p2', feishuBotId: 'fs-shared' },
+      { source: 'feishu' as const, externalUserId: 'ou_legacy', lastRejectedAt: 1, rejectCount: 1, feishuBotId: 'fs-shared' },
+      { source: 'feishu' as const, externalUserId: 'ou_otherapp', lastRejectedAt: 1, rejectCount: 1, feishuBotId: 'fs-other' },
+    ]
+    // bot p1 当前绑定 fs-shared；ou_2 已明确归属 p2 所以不应出现在 p1 列表，legacy 按 feishuBotId 兼容显示
+    const filtered = filterRejectedUsersForBot(users, 'p1', ['fs-shared'])
+    expect(filtered.map((u) => u.externalUserId)).toEqual(['ou_1', 'ou_legacy'])
+  })
+})
 
 describe('飞书应用绑定 BotProfile 的准入判定', () => {
   test('Given 未绑定 botProfileId When 判定准入 Then 返回 legacy 走原有飞书流程', () => {

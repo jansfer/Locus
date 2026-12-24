@@ -15,6 +15,7 @@
 
 import * as React from 'react'
 import { useAtom, useStore } from 'jotai'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import { toast } from 'sonner'
 import { Sparkles, X, ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -61,7 +62,7 @@ export function AgentRecommendBanner(): React.ReactElement | null {
     setMigrating(true)
     try {
       const workspaces = store.get(agentWorkspacesAtom)
-      const defaultWorkspaceId = workspaces[0]?.id ?? null
+      const defaultWorkspaceId = resolveNonBotFallbackWorkspaceId(workspaces, null)
 
       // 1. 创建 Agent 会话
       const session = await window.electronAPI.createAgentSession(

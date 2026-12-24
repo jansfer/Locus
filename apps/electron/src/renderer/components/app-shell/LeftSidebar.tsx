@@ -27,8 +27,8 @@ import { UserAvatar } from '@/components/chat/UserAvatar'
 import { activeViewAtom, agentSkillsTabAtom } from '@/atoms/active-view'
 import { automationFormAtom, automationsAtom } from '@/atoms/automation-atoms'
 import { botsAtom, selectedBotIdAtom, newBotDialogOpenAtom } from '@/atoms/bot-atoms'
-import { useBotsSync } from '@/hooks/useBotsSync'
 import { useBotNavigation } from '@/hooks/useBotNavigation'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import { planningTabAtom } from '@/atoms/planning-atoms'
 import { appModeAtom, type AppMode } from '@/atoms/app-mode'
 import { settingsOpenAtom, settingsTabAtom } from '@/atoms/settings-tab'
@@ -617,7 +617,6 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   const language = React.useSyncExternalStore(subscribeI18n, getI18nLanguage)
   const [activeView, setActiveView] = useAtom(activeViewAtom)
   const setAutomationForm = useSetAtom(automationFormAtom)
-  useBotsSync()
   const bots = useAtomValue(botsAtom)
   const runningSessionIds = useAtomValue(agentRunningSessionIdsAtom)
   const setSelectedBotId = useSetAtom(selectedBotIdAtom)
@@ -1315,7 +1314,11 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
   /** 在指定项目中创建 Agent 会话；未指定时使用当前项目 */
   const createAgentSessionInWorkspace = React.useCallback(async (workspaceId?: string): Promise<void> => {
     try {
-      const targetWorkspaceId = workspaceId ?? currentWorkspaceId ?? undefined
+      const rawTarget = workspaceId ?? currentWorkspaceId ?? undefined
+      const rawIsBotWs = rawTarget ? Boolean(workspaces.find((w) => w.id === rawTarget)?.botId) : false
+      const targetWorkspaceId = rawIsBotWs
+        ? (resolveNonBotFallbackWorkspaceId(workspaces, currentWorkspaceId) ?? undefined)
+        : rawTarget
       if (targetWorkspaceId && targetWorkspaceId !== currentWorkspaceId) {
         setCurrentWorkspaceId(targetWorkspaceId)
         window.electronAPI.updateSettings({ agentWorkspaceId: targetWorkspaceId }).catch(console.error)
@@ -1351,11 +1354,12 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     } catch (error) {
       console.error('[侧边栏] 创建 Agent 会话失败:', error)
     }
-  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap])
+  }, [agentChannelId, agentModelId, currentWorkspaceId, openSession, setActiveView, setAgentSessions, setCurrentWorkspaceId, setSessionChannelMap, setSessionModelMap, workspaces])
 
   /** 切换当前项目；点击当前已选中工作区标题时则折叠/展开其会话列表 */
   const handleSelectProject = React.useCallback((workspaceId: string): void => {
-    if (workspaces.find((workspace) => workspace.id === workspaceId)?.archived) return
+    const selectedWs = workspaces.find((workspace) => workspace.id === workspaceId)
+    if (!selectedWs || selectedWs.archived || selectedWs.botId) return
     if (workspaceId === currentWorkspaceId) {
       // 点击当前工作区 → 折叠/展开会话列表
       setCollapsedWorkspaceIds((prev) => toggleSetEntry(prev, workspaceId))
@@ -1492,7 +1496,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       })
 
       if (workspaceId === currentWorkspaceId) {
-        const fallback = remainingWorkspaces.find((item) => item.slug === 'default') ?? remainingWorkspaces[0] ?? null
+        const fallbackId = resolveNonBotFallbackWorkspaceId(remainingWorkspaces, null)
+        const fallback = fallbackId ? remainingWorkspaces.find((item) => item.id === fallbackId) ?? null : null
         setCurrentWorkspaceId(fallback?.id ?? null)
         if (fallback) {
           window.electronAPI.updateSettings({ agentWorkspaceId: fallback.id }).catch(console.error)
@@ -2030,10 +2035,9 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       const updated = await window.electronAPI.updateAgentWorkspace(workspaceId, { archived: !workspace.archived })
       setWorkspaces((previous) => previous.map((item) => item.id === workspaceId ? updated : item))
       if (updated.archived && currentWorkspaceId === workspaceId) {
-        const fallback = workspaces.find((item) => item.slug === 'default' && !item.archived)
-          ?? workspaces.find((item) => item.id !== workspaceId && !item.archived)
-        setCurrentWorkspaceId(fallback?.id ?? null)
-        if (fallback) void window.electronAPI.updateSettings({ agentWorkspaceId: fallback.id }).catch(console.error)
+        const fallbackId = resolveNonBotFallbackWorkspaceId(workspaces.filter((item) => item.id !== workspaceId), null)
+        setCurrentWorkspaceId(fallbackId)
+        window.electronAPI.updateSettings({ agentWorkspaceId: fallbackId ?? undefined }).catch(console.error)
       }
       toast.success(updated.archived ? t('appShell.projectArchived') : t('appShell.projectRestored'))
     } catch (error) {

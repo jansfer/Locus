@@ -2,7 +2,7 @@
 
 > 日期：2026-12-24  
 > 状态：**MVP 已实现**（提交在分支 `jansfer/feat-orca-bot-plan`，未依赖 Slack 改动）  
-> 包版本：`@proma/shared` `0.1.83`、`@proma/electron` `0.19.92`  
+> 包版本：`@proma/shared` `0.1.84`、`@proma/electron` `0.19.93`（含一轮独立审查修复）  
 > 参考来源：`stablyai/orca` `main`（MIT，`package.json` `1.4.214`，GitHub Trees/Blobs API 核实源码）、本机已安装 Orca 实测（`~/.orca/bots/` 真实目录、`%APPDATA%/orca/` 落盘文件、`orca bot --help`）、Locus 仓库源码与根目录 `AGENTS.md`。
 
 ---
@@ -192,7 +192,7 @@ Locus 现有「Bot」均指 IM 应用：`SettingsTab = 'bots'`、`BotHubSettings
 
 ### 4.3 删除与生命周期保护
 
-- 默认删除（`deleteWorkspaceFiles: false`）：删除 `BotProfile`、**归档**其名下所有会话（保留聊天历史可查）、**暂停**关联 `Automation`（保留运行记录）、**解绑所有指向它的飞书应用**并重启对应 Bridge；磁盘 workspace 目录保留。
+- 默认删除（`deleteWorkspaceFiles: false`）：先对所有 `botId` 匹配的会话执行**无墓碑停止 + 清理 pending/队列**（`stopSessionsWithoutTombstone` → `stopAgentForArchive`，避免运行中的 run 在归档后继续执行，也不写会阻止恢复的删除墓碑），再将其名下会话标记**归档**、删除 `BotProfile`、**暂停**关联 `Automation`、**解绑所有指向它的飞书应用**并重启对应 Bridge、若全局默认项目指向该 Bot 工作区则回退普通默认项目；磁盘 workspace 目录保留。
 - 勾选彻底删除目录（`deleteWorkspaceFiles: true`）：先用 `assertSafeBotWorkspace` 校验 `ws.botId` 存在、`slug` 以 `bot-` 开头、无路径分隔符与越界（`basename(resolve(slug)) === slug`），先停止并删除该工作区内会话记录，再删除 workspace 索引与目录。单测覆盖伪造 `../escape` slug 拒绝删除。
 
 ### 4.4 IPC 四层契约与模块划分
@@ -291,7 +291,7 @@ Locus 现有「Bot」均指 IM 应用：`SettingsTab = 'bots'`、`BotHubSettings
 - **本地 JSON 原子写**：全部走 `safe-file.ts`，无新增数据库；保留 `@proma/*`、`~/.proma`、`proma-file://` 等内部标识。
 - **Pi runtime 与指令注入**：只用 Pi runtime，`SOUL.md` 走 orchestrator 显式拼入 `systemPrompt`，未恢复任何环境式 `AGENTS.md`/`CLAUDE.md` 自动发现；未改动 `project-instruction-resolver.ts` 的显式授权边界。
 - **i18n**：新建 `locales/zh-CN/bots.ts` 与 `locales/en/bots.ts`，在两边 `index.ts` 注册；`MirrorStructure` 与 `i18n.test.ts` 键集合一致性测试通过。主进程飞书拒绝提示文本沿用飞书 Bridge 文件原有的中文消息惯例。
-- **版本号**：`packages/shared/package.json` `0.1.82 → 0.1.83`、`apps/electron/package.json` `0.19.91 → 0.19.92`，`bun.lock` 中对应 workspace 版本同步更新。`apps/cli` 与 `default-skills` 未修改。`release-notes/` 未触碰。
+- **版本号**：首个提交升至 `0.1.83` / `0.19.92`，审查修复提交再升至 `0.1.84` / `0.19.93`（`bun.lock` 同步）。`apps/cli` 与 `default-skills` 未修改，`release-notes/` 未触碰。`apps/cli` 与 `default-skills` 未修改。`release-notes/` 未触碰。
 - **品牌与合规**：无新 npm 依赖（头像缩放复用已有 `sharp`），无 Orca mascot 美术资源复制（只用 Locus 自有 `locus-logos`），无上游商业链接引入。
 
 ---
@@ -370,3 +370,24 @@ Ran 112 tests across 11 files.
 - **阶段 2（工作管理）**：JSON 版轻量 Items（`~/.proma/bot-items.json`，`needs_you`/`working`/`waiting` 等状态 + 乐观锁）+ Pi customTools（`bot_item_*`、飞书内直接卡片链接到 Locus 会话），Workers 委派与 linked worktree 产品化（在现有 `agent-collaboration-tools.ts` 一层委派基础上扩展）。
 - **阶段 2 外部渠道扩展**：Slack 绑定（复用本次抽象出来的 `botProfileId` 模式与 `BotMember.source: 'slack'`，直接套用 Slack Bridge 已有的 `plan` Block Kit 审批卡与 `slackBridgeManager.restartBot`，此时才动 Slack 代码）；钉钉/微信按需求再接。
 - **阶段 3（自治与可移植）**：记忆自动整理（`plan` 只读生成整理草稿 + 快照备份 + 一键 Undo）、Look around（只读 Automation 预设）、模板导出/导入包（严格剥离 Token/Secret/mcp headers）、Bot 提议新 Bot 确认卡片。
+
+---
+
+## 八、独立审查修复记录（追加提交）
+
+针对独立审查提出的 3 项阻断、8 项重要与建议改进全部核对代码事实后修复：
+
+1. **全局当前项目污染（阻断 1）**：新增 `packages/shared/src/utils/workspace-guard.ts` 纯函数 `resolveSyncableGlobalWorkspaceId` 与 `resolveNonBotFallbackWorkspaceId`。统一接入 `useOpenSession`、`useSyncActiveTabSideEffects`、以及审查额外排查出的 `TabBar`、`TabSwitcher`、`useFocusAgentSessionInput`——Bot 会话或 Bot 工作区不再写 `currentAgentWorkspaceIdAtom` 或 `settings.agentWorkspaceId`。`main.tsx` 初始恢复、`MigrateToAgentButton`、`AgentRecommendBanner`、`LeftSidebar` 新建会话/切换项目/归档/删除回退全部走非 Bot 列表；删除 Bot 时前端与主进程双侧检查并回退 `agentWorkspaceId`。
+2. **飞书审批/问答闭环（阻断 2）**：
+   - `activeRunInitiatorBySession` 记录本轮飞书 run 发起人并在 run 结束 finally 清除，pending 的 `userId` 取本轮发起人；同时非飞书发起 run（桌面 run）不往飞书群推送审批提示。非发起人回复命中 pending 时给 60s 节流的等待提示并消费（不入队成为下一轮任务）；`/stop` 等控制命令一律放行。
+   - 群 @ 门禁前用纯函数 `shouldBypassGroupMentionForBotInteraction` 放行 Bot 模式下的 pending 文本回复与斜杠命令；若文本未被 pending 消费则补跑一次原群门禁，防止漏网。
+   - 桌面端审批 IPC 响应后向 `agentEventBus` 广播 `exit_plan_mode_resolved` / `ask_user_resolved`；`ExitPlan` / `AskUser` 服务的 abort、`clearSessionPending`、`cancelAskUser` 通过新增 `onCancelled` 回调由编排器发出 resolved 总线事件，Bridge 统一经 `BotTextInteractionTracker.completeResolved` 幂等清理。服务返回 null（已在外部处理）时清理本地 pending 并 `return false` 让文本作为普通消息继续（且若旁路群门禁则先补做群 @ 门禁）。
+3. **删除 Bot 停止运行与标准清理（阻断 3）**：区分无墓碑停止（`stopAgentForArchive` 调用 `orchestrator.stop(id, false)`，避免写墓碑或 `stoppedBeforeRunSessions` 导致归档会话无法恢复）与彻底删除标准管线（抽取 `lib/session-cleanup-service.ts`，含 `stopAgentAndDrain` 墓碑、`browserController.deleteSession`、权限/问答/计划/队列清理、`closeTerminalsForSession`、`deleteAgentSession`、watcher 释放、`removeBindingsForDeletedWorkspace`）。默认删除先 `await stopSessionsByIds` 再归档；彻底删除严格按 `s.botId === botId` 过滤会话，不误删同目录无 `botId` 会话。`ipc.ts` 的 `DELETE_SESSION` / `DELETE_WORKSPACE` 同步复用抽取后的共享函数。
+4. **重要与建议项**：
+   - `/list` 与 `/switch` 共用 `getFeishuSwitchableSessions` 与 `resolveFeishuSwitchTarget`，序号严格一致；switch 的 `modelId` 走 `resolveFeishuSwitchModelId`（Bot 模式 `bot.modelId` 优先），切到未标 `botId` 的 Bot 工作区会话时补齐 `botId`。
+   - `bots.json` 读取经 `normalizeStoredBot` 归一化（`members`/`avatar`/`purpose`/`paused` 等默认值与安全类型清洗，`version` 合法性与高版本号保留），管理器所有异步写操作走单一 Promise 串行队列（并发 `create` 同名只成 1 个且无孤儿目录，并发 `ensureHomeChat` 只建 1 个会话）。
+   - 系统提示词改用 `joinBotSystemPromptSections`（`\n\n` 分段、空段忽略）；`SOUL.md` 注入按 `BOT_SOUL_MAX_CHARS`（32k）截断并附完整绝对路径；模型拼接顺序为 基础提示词 → Bot 段 → 附加目录段。
+   - 被拒记录写入 `botProfileId`；`rejectBotInbound` 先查 10 分钟冷却再决定是否查用户名/写盘；群聊未被 @ 且未绑定会话的消息只静默拦截与记录不回复打扰（仍记录供一键加白）；UI 用 `filterRejectedUsersForBot` 按当前 Bot 过滤（兼容旧 `feishuBotId` 记录）。
+   - relink/清除绑定/彻底删除释放旧目录 watcher；`assertSafeBotWorkspace` 校验 `ws.botId === target.id`；重命名 Bot 同步唯一化更新专属工作区显示名；`UPDATE_WORKSPACE` 通用 IPC 拦截 Bot 工作区。
+   - `BotSoulTab` 的 MEMORY.md 冲突与失败均保留用户草稿并弹「重新加载 / 用草稿覆盖」对话框；Automation 表单对 Bot 任务禁用工作区选择并显示锁定说明，主进程 CREATE 与 UPDATE 双侧强制写 `bot.homeWorkspaceId`（UPDATE 未传 `botId` 时也沿用 `existing.botId` 锁定）。
+   - 建议项：`useBotsSync` 仅在 `AppShell` 挂一次；删除死代码 `botDetailSessionsAtom`；`BotsView` 暂停失败补 toast、去除重复三元；非 schedule 标签页清理遗留 Automation 表单；审批提示改纯文本无 `**`；`sharp` 加 `limitInputPixels`。

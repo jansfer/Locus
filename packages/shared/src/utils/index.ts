@@ -67,6 +67,11 @@ export {
 } from './thinking-signature-error'
 export { normalizePathForCompare } from './normalize-path'
 export {
+  resolveNonBotFallbackWorkspaceId,
+  resolveSyncableGlobalWorkspaceId,
+} from './workspace-guard'
+export type { SessionWorkspaceBotRef, WorkspaceBotRef } from './workspace-guard'
+export {
   MAX_NORMALIZED_SEARCH_QUERY_LENGTH,
   MAX_SEARCH_QUERY_SOURCE_LENGTH,
   findBestSearchMatch,

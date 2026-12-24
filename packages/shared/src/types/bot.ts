@@ -91,6 +91,8 @@ export interface RejectedExternalUser {
   /** 对应的飞书应用内部配置 ID（FeishuBotConfig.id） */
   feishuBotId?: string
   feishuBotName?: string
+  /** 产生拒绝时飞书应用绑定的 Locus BotProfile.id（用于按当前 Bot 过滤展示） */
+  botProfileId?: string
   lastRejectedAt: number
   rejectCount: number
 }
@@ -126,6 +128,18 @@ export function validateBotPurpose(purpose?: string): string {
     throw new Error('bot_purpose_too_long: 职责描述不能超过 500 字')
   }
   return trimmed
+}
+
+/** 按当前 Bot 过滤最近被拒用户：新记录优先按 botProfileId，旧记录按已绑定的 feishuBotId 兼容 */
+export function filterRejectedUsersForBot<T extends { botProfileId?: string; feishuBotId?: string }>(
+  users: readonly T[],
+  botId: string,
+  boundFeishuBotIds: readonly string[],
+): T[] {
+  return users.filter((u) => {
+    if (u.botProfileId) return u.botProfileId === botId
+    return Boolean(u.feishuBotId && boundFeishuBotIds.includes(u.feishuBotId))
+  })
 }
 
 export const BOT_IPC_CHANNELS = {

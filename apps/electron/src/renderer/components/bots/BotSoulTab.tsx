@@ -37,6 +37,7 @@ export function BotSoulTab({ bot }: { bot: BotProfile }): React.ReactElement {
   const [savedMemory, setSavedMemory] = React.useState('')
   const [memorySize, setMemorySize] = React.useState(0)
   const [memorySaving, setMemorySaving] = React.useState(false)
+  const [memoryConflictOpen, setMemoryConflictOpen] = React.useState(false)
 
   const loadSoul = React.useCallback(async (): Promise<void> => {
     const res = await window.electronAPI.getBotSoul(bot.id)
@@ -88,16 +89,24 @@ export function BotSoulTab({ bot }: { bot: BotProfile }): React.ReactElement {
     }
   }
 
-  const saveMemory = async (): Promise<void> => {
+  const saveMemory = async (forceOverwrite = false): Promise<void> => {
     if (!workspaceSlug) return
     setMemorySaving(true)
     try {
-      await window.electronAPI.writeWorkspaceAutoMemoryFile(workspaceSlug, 'MEMORY.md', memoryText, savedMemory)
+      await window.electronAPI.writeWorkspaceAutoMemoryFile(
+        workspaceSlug,
+        'MEMORY.md',
+        memoryText,
+        forceOverwrite ? undefined : savedMemory,
+      )
+      setMemoryConflictOpen(false)
       await loadMemory()
       toast.success(t('bots.soul.memorySaveSuccess'))
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error))
-      await loadMemory()
+      const msg = error instanceof Error ? error.message : String(error)
+      // 冲突或其他失败均保留用户当前草稿，不覆盖丢失
+      if (msg.includes('文件已被外部更新')) setMemoryConflictOpen(true)
+      else toast.error(msg)
     } finally {
       setMemorySaving(false)
     }
@@ -199,7 +208,7 @@ export function BotSoulTab({ bot }: { bot: BotProfile }): React.ReactElement {
           className="font-mono text-xs leading-relaxed"
         />
         <div className="flex justify-end">
-          <Button size="sm" variant="outline" disabled={!memoryDirty || memorySaving || !workspaceSlug} onClick={() => void saveMemory()}>
+          <Button size="sm" variant="outline" disabled={!memoryDirty || memorySaving || !workspaceSlug} onClick={() => void saveMemory(false)}>
             {memorySaving && <Loader2 size={13} className="mr-1.5 animate-spin" />}
             {t('bots.soul.memorySaveBtn')}
           </Button>
@@ -217,6 +226,23 @@ export function BotSoulTab({ bot }: { bot: BotProfile }): React.ReactElement {
               {t('bots.soul.reloadBtn')}
             </AlertDialogCancel>
             <AlertDialogAction onClick={() => void saveSoul(true)}>
+              {t('bots.soul.overwriteBtn')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={memoryConflictOpen} onOpenChange={setMemoryConflictOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('bots.soul.conflictTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('bots.soul.conflictDesc')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel onClick={() => { setMemoryConflictOpen(false); void loadMemory() }}>
+              {t('bots.soul.reloadBtn')}
+            </AlertDialogCancel>
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); void saveMemory(true) }}>
               {t('bots.soul.overwriteBtn')}
             </AlertDialogAction>
           </AlertDialogFooter>

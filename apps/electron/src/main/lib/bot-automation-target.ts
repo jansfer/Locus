@@ -51,8 +51,33 @@ export function resolveAutomationBotCreateDefaults(
   if (!input.botId) return { workspaceId: input.workspaceId, channelId: input.channelId }
   return {
     botId: input.botId,
-    workspaceId: input.workspaceId ?? bot?.homeWorkspaceId,
+    // Bot 任务工作区强制锁定为 Bot 专属工作区，忽略调用方传入的其它 workspaceId
+    workspaceId: bot ? bot.homeWorkspaceId : input.workspaceId,
     channelId: input.channelId ?? bot?.channelId,
+  }
+}
+
+/** updateAutomation 中应用 botId 变更；botId 改变时清空 lastSessionId 防止跨 Bot 复用 */
+export function applyAutomationBotFields(
+  target: { botId?: string; lastSessionId?: string },
+  input: { botId?: string },
+): void {
+  if (input.botId === undefined) return
+  const nextBotId = input.botId || undefined
+  if (nextBotId !== target.botId) {
+    target.botId = nextBotId
+    target.lastSessionId = undefined
+  }
+}
+
+/** 调度器新建 Automation 会话时写入的元数据补丁（绑定 Bot 时打上 botId） */
+export function buildAutomationSessionMetaPatch(
+  automationId: string,
+  botId?: string,
+): { sourceAutomationId: string; botId?: string } {
+  return {
+    sourceAutomationId: automationId,
+    ...(botId ? { botId } : {}),
   }
 }
 

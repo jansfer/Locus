@@ -10,6 +10,7 @@
 import {
   BOT_MEMORY_INJECT_MAX_CHARS,
   BOT_MEMORY_INJECT_MAX_LINES,
+  BOT_SOUL_MAX_CHARS,
 } from '@proma/shared'
 
 export const SOUL_STARTER_MARKER = '<!-- locus-bot-soul-starter -->'
@@ -85,7 +86,12 @@ export interface BotContextPromptInput {
 /** 构建注入到 Bot 会话 systemPrompt 的角色与记忆段落 */
 export function buildBotContextPrompt(input: BotContextPromptInput): string {
   const purpose = input.purpose.trim() || '（主人尚未填写一句话职责，可在对话中了解并在首轮后完善）'
-  const soulText = input.soul?.trim() || '(尚未填写)'
+  const rawSoul = input.soul?.trim() || ''
+  const soulText = !rawSoul
+    ? '(尚未填写)'
+    : rawSoul.length > BOT_SOUL_MAX_CHARS
+      ? `${rawSoul.slice(0, BOT_SOUL_MAX_CHARS)}\n…（SOUL.md 超过 ${BOT_SOUL_MAX_CHARS} 字符已截断，完整内容见绝对路径：${input.soulPath}）`
+      : rawSoul
   const memoryRaw = input.memoryIndex ?? ''
   const { text: memoryExcerpt, omittedLines } = truncateBotMemoryIndex(memoryRaw)
 
@@ -143,4 +149,16 @@ export function buildBotContextPrompt(input: BotContextPromptInput): string {
   }
 
   return lines.join('\n')
+}
+
+/** 把基础系统提示词、Bot 角色段与附加目录段用规范空行拼接（空段自动忽略，防直接相加粘连） */
+export function joinBotSystemPromptSections(
+  systemPromptAppend: string,
+  botSection: string,
+  additionalDirectoriesPrompt: string,
+): string {
+  return [systemPromptAppend, botSection, additionalDirectoriesPrompt]
+    .map((part) => (part ?? '').trim())
+    .filter(Boolean)
+    .join('\n\n')
 }

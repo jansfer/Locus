@@ -8,8 +8,10 @@ import * as React from 'react'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
 import { appModeAtom } from '@/atoms/app-mode'
 import { currentConversationIdAtom } from '@/atoms/chat-atoms'
+import { resolveSyncableGlobalWorkspaceId } from '@proma/shared'
 import {
   agentSessionsAtom,
+  agentWorkspacesAtom,
   currentAgentSessionIdAtom,
   currentAgentWorkspaceIdAtom,
   unviewedCompletedSessionIdsAtom,
@@ -45,9 +47,10 @@ export function useFocusAgentSessionInput(): FocusAgentSessionInput {
     })
 
     const session = agentSessions.find((item) => item.id === sessionId)
-    if (session?.workspaceId) {
-      setCurrentAgentWorkspaceId(session.workspaceId)
-      window.electronAPI.updateSettings({ agentWorkspaceId: session.workspaceId }).catch(console.error)
+    const syncWorkspaceId = resolveSyncableGlobalWorkspaceId(session, store.get(agentWorkspacesAtom))
+    if (syncWorkspaceId) {
+      setCurrentAgentWorkspaceId(syncWorkspaceId)
+      window.electronAPI.updateSettings({ agentWorkspaceId: syncWorkspaceId }).catch(console.error)
     }
 
     // 等待 AgentView 成为当前内容，再复用其既有输入框聚焦事件。

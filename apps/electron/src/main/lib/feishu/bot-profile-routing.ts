@@ -80,6 +80,59 @@ export function applyFeishuBotProfileBinding<T extends { id: string; botProfileI
   })
 }
 
+/**
+ * Bot 绑定群聊是否绕过「必须 @」门禁以尽快处理 pending 文本审批或控制命令。
+ * 调用方在消息进入队列前仍需对未被 pending 消费的正常文本重新执行群 @ 门禁，避免漏网。
+ */
+export function shouldBypassGroupMentionForBotInteraction(input: {
+  isBotBoundBridge: boolean
+  chatType: string
+  messageType: string
+  quickText: string
+  hasPendingForChat: boolean
+}): boolean {
+  if (!input.isBotBoundBridge || input.chatType !== 'group') return false
+  if (input.messageType !== 'text') return false
+  const t = input.quickText.trim()
+  if (t.startsWith('/')) return true
+  return input.hasPendingForChat
+}
+
+/** /list 与 /switch 共用的会话源列表：Bot 模式下仅含 Bot 专属工作区会话 */
+export function getFeishuSwitchableSessions<T extends { workspaceId?: string }>(
+  sessions: readonly T[],
+  bot: { homeWorkspaceId: string } | undefined,
+): T[] {
+  return bot ? sessions.filter((s) => s.workspaceId === bot.homeWorkspaceId) : [...sessions]
+}
+
+/** 基于同一过滤源解析 /switch 的序号或 ID 前缀 */
+export function resolveFeishuSwitchTarget<T extends { id: string; workspaceId?: string }>(
+  sessions: readonly T[],
+  bot: { homeWorkspaceId: string } | undefined,
+  arg: string,
+): T | undefined {
+  const list = getFeishuSwitchableSessions(sessions, bot)
+  const index = Number(arg)
+  if (Number.isInteger(index) && index >= 1 && index <= list.length) return list[index - 1]
+  return list.find((s) => s.id.startsWith(arg))
+}
+
+export function resolveFeishuSwitchModelId(input: {
+  botBound: boolean
+  botModelId?: string
+  matchModelId?: string
+  feishuDefaultModelId?: string
+  appDefaultModelId?: string
+}): string | undefined {
+  if (input.botBound) {
+    return input.botModelId || input.matchModelId || input.feishuDefaultModelId || input.appDefaultModelId || undefined
+  }
+  return input.feishuDefaultModelId || input.appDefaultModelId || undefined
+}
+
+export { filterRejectedUsersForBot } from '@proma/shared'
+
 export function isFeishuSessionAllowedForBot(
   sessionWorkspaceId: string | undefined,
   botHomeWorkspaceId: string,

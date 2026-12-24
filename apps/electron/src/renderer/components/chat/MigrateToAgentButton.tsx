@@ -10,6 +10,7 @@
 
 import * as React from 'react'
 import { useStore } from 'jotai'
+import { resolveNonBotFallbackWorkspaceId } from '@proma/shared'
 import { toast } from 'sonner'
 import { Bot, Loader2 } from 'lucide-react'
 import { MessageAction } from '@/components/ai-elements/message'
@@ -48,7 +49,7 @@ export function MigrateToAgentButton({ conversationId }: MigrateToAgentButtonPro
     setMigrating(true)
     try {
       const workspaces = store.get(agentWorkspacesAtom)
-      const defaultWorkspaceId = workspaces[0]?.id ?? null
+      const defaultWorkspaceId = resolveNonBotFallbackWorkspaceId(workspaces, null)
 
       // 1. 创建 Agent 会话
       const session = await window.electronAPI.createAgentSession(

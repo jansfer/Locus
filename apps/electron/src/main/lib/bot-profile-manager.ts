@@ -3,7 +3,7 @@
  *
  * 持久化：单一事实源 bots.json，经 safe-file.ts 原子写；
  * Home 目录复用专属 AgentWorkspace（目录下含 SOUL.md 与现有 memory/）。
- * 生产环境接线见 bot-service.ts（此处不直接 import Electron 或 agent-service，避免测试启动 Electron）。
+ * 所有异步写操作通过单一 Promise 串行队列互斥，防止并发 create 重名和 ensureHomeChat 双会话。
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -38,7 +38,7 @@ export interface BotWorkspacePort {
 
 export interface BotSessionPort {
   id: string
-  workspaceId?: string
+  botId?: string
 }
 
 export interface BotSessionMetaPatch {
@@ -71,35 +71,56 @@ export interface BotProfileManagerDeps {
   }) => BotSessionPort
   updateSessionMeta: (id: string, updates: BotSessionMetaPatch) => void
   listSessionsByBotId: (botId: string) => BotSessionPort[]
-  /** 彻底删除 Bot 工作目录时清理该目录下的会话 */
-  deleteSessionsInWorkspace?: (workspaceId: string) => Promise<void> | void
-  /** 删除 Bot 后清理飞书绑定与暂停其定时任务 */
-  cleanupBotReferences?: (botId: string) => Promise<void> | void
+  /** 归档前停止运行（不带删除墓碑，保留会话可恢复），由上层 await drain 完成 */
+  stopSessionsByIds?: (sessionIds: readonly string[]) => Promise<void>
+  /** 彻底删除会话（走标准墓碑 + 清理管线） */
+  deleteSessionsByIds?: (sessionIds: readonly string[]) => Promise<void>
+  /** 删除 Bot 后清理飞书绑定、暂停定时任务与修正全局默认工作区 */
+  cleanupBotReferences?: (botId: string, homeWorkspaceId?: string) => Promise<void> | void
+  /** 重命名 Bot 后同步专属 AgentWorkspace 显示名（best-effort） */
+  renameWorkspace?: (workspaceId: string, botName: string) => Promise<void> | void
   now?: () => number
 }
 
 interface BotsFileData {
-  version: 1
+  version: number
   bots: BotProfile[]
   recentRejectedUsers: RejectedExternalUser[]
 }
 
+const BOTS_FILE_VERSION = 1
 const AVATAR_PRESET_DEFAULT: BotAvatar = { kind: 'preset', presetId: 'brand' }
+const PRESET_IDS = new Set(['brand', 'black', 'transparent', 'white'])
 const REJECTED_USER_MAX = 50
 
 export function createBotProfileManager(deps: BotProfileManagerDeps) {
   const now = () => deps.now?.() ?? Date.now()
+  let mutationTail: Promise<void> = Promise.resolve()
+
+  /** 非重入 Promise 串行队列：内部方法只调用无锁私有 helper，避免自锁 */
+  function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = mutationTail.then(fn, fn)
+    mutationTail = run.then(() => undefined, () => undefined)
+    return run
+  }
 
   function readFileData(): BotsFileData {
     const raw = readJsonFileSafe<Partial<BotsFileData>>(deps.filePath)
-    if (!raw || !Array.isArray(raw.bots)) {
-      return { version: 1, bots: [], recentRejectedUsers: [] }
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.bots)) {
+      return { version: BOTS_FILE_VERSION, bots: [], recentRejectedUsers: [] }
     }
-    const bots = raw.bots.filter(isValidStoredBot)
+    const version = typeof raw.version === 'number' && Number.isFinite(raw.version) && raw.version >= BOTS_FILE_VERSION
+      ? raw.version
+      : BOTS_FILE_VERSION
+    const bots: BotProfile[] = []
+    for (const entry of raw.bots) {
+      const normalized = normalizeStoredBot(entry, now())
+      if (normalized) bots.push(normalized)
+    }
     const rejected = Array.isArray(raw.recentRejectedUsers)
       ? raw.recentRejectedUsers.filter(isValidRejectedUser)
       : []
-    return { version: 1, bots, recentRejectedUsers: rejected }
+    return { version, bots, recentRejectedUsers: rejected }
   }
 
   function writeFileData(data: BotsFileData): void {
@@ -146,152 +167,179 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
   return {
     list(): BotProfile[] {
       return readFileData().bots
-        .map((b) => ({ ...b }))
+        .map((b) => ({ ...b, members: [...b.members] }))
         .sort((a, b) => (a.sidebarOrder ?? 0) - (b.sidebarOrder ?? 0) || a.createdAt - b.createdAt)
     },
 
     getById(botId: string): BotProfile | undefined {
       const found = readFileData().bots.find((b) => b.id === botId)
-      return found ? { ...found } : undefined
+      return found ? { ...found, members: [...found.members] } : undefined
     },
 
-    async create(input: CreateBotInput): Promise<BotProfile> {
-      const data = readFileData()
-      const name = validateBotName(input.name, data.bots)
-      const purpose = validateBotPurpose(input.purpose)
-      if (input.permissionMode && !PROMA_PERMISSION_MODES.includes(input.permissionMode)) {
-        throw new Error('bot_permission_invalid: 不支持的权限模式')
-      }
-
-      const id = randomUUID()
-      const slug = `bot-${randomBytes(4).toString('hex')}`
-      const timestamp = now()
-      const profile: BotProfile = {
-        id,
-        name,
-        purpose,
-        avatar: input.avatar ? { ...input.avatar } : { ...AVATAR_PRESET_DEFAULT },
-        paused: false,
-        homeWorkspaceId: '',
-        ...(input.channelId ? { channelId: input.channelId } : {}),
-        ...(input.modelId ? { modelId: input.modelId } : {}),
-        ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel } : {}),
-        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
-        members: sanitizeMembers(input.members),
-        ...(input.templateId ? { templateId: input.templateId } : {}),
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      }
-
-      let createdWs: BotWorkspacePort | undefined
-      try {
-        createdWs = await deps.createWorkspace({
-          name: `${name}（Bot）`,
-          slug,
-          botId: id,
-          projectRootPath: input.projectRootPath,
-        })
-        profile.homeWorkspaceId = createdWs.id
-
-        const rootDir = deps.workspaceRootResolver(createdWs.slug)
-        mkdirSync(rootDir, { recursive: true })
-        const soulPath = soulFilePath(createdWs)
-        if (!existsSync(soulPath)) {
-          writeTextFileAtomic(soulPath, input.soul?.trim() ? input.soul : buildStarterBotSoul(name, purpose))
+    create(input: CreateBotInput): Promise<BotProfile> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const name = validateBotName(input.name, data.bots)
+        const purpose = validateBotPurpose(input.purpose)
+        if (input.permissionMode && !PROMA_PERMISSION_MODES.includes(input.permissionMode)) {
+          throw new Error('bot_permission_invalid: 不支持的权限模式')
         }
 
-        data.bots.push(profile)
+        const id = randomUUID()
+        const slug = `bot-${randomBytes(4).toString('hex')}`
+        const timestamp = now()
+        const profile: BotProfile = {
+          id,
+          name,
+          purpose,
+          avatar: input.avatar ? normalizeAvatar(input.avatar) : { ...AVATAR_PRESET_DEFAULT },
+          paused: false,
+          homeWorkspaceId: '',
+          ...(input.channelId ? { channelId: input.channelId } : {}),
+          ...(input.modelId ? { modelId: input.modelId } : {}),
+          ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel } : {}),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+          members: sanitizeMembers(input.members),
+          ...(input.templateId ? { templateId: input.templateId } : {}),
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        }
+
+        let createdWs: BotWorkspacePort | undefined
+        try {
+          createdWs = await deps.createWorkspace({
+            name: `${name}（Bot）`,
+            slug,
+            botId: id,
+            projectRootPath: input.projectRootPath,
+          })
+          profile.homeWorkspaceId = createdWs.id
+
+          const rootDir = deps.workspaceRootResolver(createdWs.slug)
+          mkdirSync(rootDir, { recursive: true })
+          const soulPath = soulFilePath(createdWs)
+          if (!existsSync(soulPath)) {
+            writeTextFileAtomic(soulPath, input.soul?.trim() ? input.soul : buildStarterBotSoul(name, purpose))
+          }
+
+          // 在持有互斥锁期间重新读取最新索引再追加写回
+          const fresh = readFileData()
+          const recheckName = validateBotName(profile.name, fresh.bots)
+          profile.name = recheckName
+          fresh.bots.push(profile)
+          writeFileData(fresh)
+        } catch (error) {
+          if (createdWs) {
+            try { deps.deleteWorkspace(createdWs.id) } catch { /* 回滚失败仅残留空目录 */ }
+          }
+          throw error
+        }
+
+        return { ...profile }
+      })
+    },
+
+    update(input: UpdateBotInput): Promise<BotProfile> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const idx = data.bots.findIndex((b) => b.id === input.id)
+        if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${input.id}）`)
+        const current = data.bots[idx]!
+
+        const next: BotProfile = { ...current, members: [...current.members], updatedAt: now() }
+        if (input.name !== undefined) {
+          next.name = validateBotName(input.name, data.bots, current.id)
+        }
+        if (input.purpose !== undefined) next.purpose = validateBotPurpose(input.purpose)
+        if (input.avatar !== undefined) next.avatar = normalizeAvatar(input.avatar)
+        if (input.paused !== undefined) next.paused = Boolean(input.paused)
+        if (input.channelId !== undefined) next.channelId = input.channelId || undefined
+        if (input.modelId !== undefined) next.modelId = input.modelId || undefined
+        if (input.reasoningLevel !== undefined) next.reasoningLevel = input.reasoningLevel
+        if (input.permissionMode !== undefined) {
+          if (!PROMA_PERMISSION_MODES.includes(input.permissionMode)) throw new Error('bot_permission_invalid: 不支持的权限模式')
+          next.permissionMode = input.permissionMode
+        }
+        if (input.members !== undefined) next.members = sanitizeMembers(input.members)
+        if (input.sidebarOrder !== undefined) next.sidebarOrder = Math.max(0, Math.floor(input.sidebarOrder))
+
+        if (input.projectRootPath !== undefined) {
+          await deps.setWorkspaceProjectRoot(current.homeWorkspaceId, input.projectRootPath || null)
+        }
+
+        data.bots[idx] = next
         writeFileData(data)
-      } catch (error) {
-        if (createdWs) {
-          try { deps.deleteWorkspace(createdWs.id) } catch { /* 回滚失败仅残留空目录 */ }
+
+        if (input.name !== undefined && next.name !== current.name) {
+          try {
+            await deps.renameWorkspace?.(next.homeWorkspaceId, next.name)
+          } catch (err) {
+            console.warn(`[Bot 管理] 同步专属工作区显示名失败（不影响 Bot 名称）：${next.name}`, err)
+          }
         }
-        throw error
-      }
-
-      return { ...profile }
+        return { ...next, members: [...next.members] }
+      })
     },
 
-    async update(input: UpdateBotInput): Promise<BotProfile> {
-      const data = readFileData()
-      const idx = data.bots.findIndex((b) => b.id === input.id)
-      if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${input.id}）`)
-      const current = data.bots[idx]!
+    delete(botId: string, options?: { deleteWorkspaceFiles?: boolean }): Promise<void> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const idx = data.bots.findIndex((b) => b.id === botId)
+        if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
+        const target = data.bots[idx]!
 
-      const next: BotProfile = { ...current, updatedAt: now() }
-      if (input.name !== undefined) {
-        next.name = validateBotName(input.name, data.bots, current.id)
-      }
-      if (input.purpose !== undefined) next.purpose = validateBotPurpose(input.purpose)
-      if (input.avatar !== undefined) next.avatar = { ...input.avatar }
-      if (input.paused !== undefined) next.paused = Boolean(input.paused)
-      if (input.channelId !== undefined) next.channelId = input.channelId || undefined
-      if (input.modelId !== undefined) next.modelId = input.modelId || undefined
-      if (input.reasoningLevel !== undefined) next.reasoningLevel = input.reasoningLevel
-      if (input.permissionMode !== undefined) {
-        if (!PROMA_PERMISSION_MODES.includes(input.permissionMode)) throw new Error('bot_permission_invalid: 不支持的权限模式')
-        next.permissionMode = input.permissionMode
-      }
-      if (input.members !== undefined) next.members = sanitizeMembers(input.members)
-      if (input.sidebarOrder !== undefined) next.sidebarOrder = Math.max(0, Math.floor(input.sidebarOrder))
+        // 严格按 botId 归属收集会话，不碰同工作区里无 botId 的普通会话
+        const botSessionIds = [...new Set(
+          deps.listSessionsByBotId(botId).filter((s) => s.botId === botId).map((s) => s.id),
+        )]
 
-      if (input.projectRootPath !== undefined) {
-        await deps.setWorkspaceProjectRoot(current.homeWorkspaceId, input.projectRootPath || null)
-      }
-
-      data.bots[idx] = next
-      writeFileData(data)
-      return { ...next }
-    },
-
-    async delete(botId: string, options?: { deleteWorkspaceFiles?: boolean }): Promise<void> {
-      const data = readFileData()
-      const idx = data.bots.findIndex((b) => b.id === botId)
-      if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
-      const target = data.bots[idx]!
-
-      if (options?.deleteWorkspaceFiles) {
-        const ws = deps.getWorkspace(target.homeWorkspaceId)
-        if (ws) assertSafeBotWorkspace(ws)
-      }
-
-      if (options?.deleteWorkspaceFiles) {
-        const ws = deps.getWorkspace(target.homeWorkspaceId)
-        if (ws) {
-          await deps.deleteSessionsInWorkspace?.(ws.id)
-          deps.deleteWorkspace(ws.id)
+        if (options?.deleteWorkspaceFiles) {
+          const ws = deps.getWorkspace(target.homeWorkspaceId)
+          if (ws) assertSafeBotWorkspace(ws, botId)
+          // 彻底删除：先走标准墓碑 + 清理管线删除会话，再删工作区目录与索引
+          await deps.deleteSessionsByIds?.(botSessionIds)
+          if (ws) deps.deleteWorkspace(ws.id)
+        } else {
+          // 默认删除保留归档：先停止并等待运行收束（不写墓碑），再归档会话
+          await deps.stopSessionsByIds?.(botSessionIds)
+          for (const id of botSessionIds) {
+            deps.updateSessionMeta(id, { archived: true })
+          }
         }
-      } else {
-        for (const s of deps.listSessionsByBotId(botId)) {
-          deps.updateSessionMeta(s.id, { archived: true })
+
+        const fresh = readFileData()
+        const freshIdx = fresh.bots.findIndex((b) => b.id === botId)
+        if (freshIdx >= 0) fresh.bots.splice(freshIdx, 1)
+        fresh.recentRejectedUsers = fresh.recentRejectedUsers.filter((u) => u.botProfileId !== botId)
+        writeFileData(fresh)
+        await deps.cleanupBotReferences?.(botId, target.homeWorkspaceId)
+      })
+    },
+
+    ensureHomeChat(botId: string): Promise<{ sessionId: string }> {
+      return runExclusive(async () => {
+        const data = readFileData()
+        const idx = data.bots.findIndex((b) => b.id === botId)
+        if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
+        const bot = data.bots[idx]!
+
+        if (bot.homeSessionId && deps.getSession(bot.homeSessionId)) {
+          return { sessionId: bot.homeSessionId }
         }
-      }
-
-      data.bots.splice(idx, 1)
-      writeFileData(data)
-      await deps.cleanupBotReferences?.(botId)
+        const session = createSessionForBot(bot, `Home · ${bot.name}`)
+        const updated: BotProfile = { ...bot, homeSessionId: session.id, updatedAt: now() }
+        data.bots[idx] = updated
+        writeFileData(data)
+        return { sessionId: session.id }
+      })
     },
 
-    async ensureHomeChat(botId: string): Promise<{ sessionId: string }> {
-      const data = readFileData()
-      const idx = data.bots.findIndex((b) => b.id === botId)
-      if (idx === -1) throw new Error(`bot_not_found: Bot 不存在（${botId}）`)
-      const bot = data.bots[idx]!
-
-      if (bot.homeSessionId && deps.getSession(bot.homeSessionId)) {
-        return { sessionId: bot.homeSessionId }
-      }
-      const session = createSessionForBot(bot, `Home · ${bot.name}`)
-      const updated: BotProfile = { ...bot, homeSessionId: session.id, updatedAt: now() }
-      data.bots[idx] = updated
-      writeFileData(data)
-      return { sessionId: session.id }
-    },
-
-    async createChat(botId: string, title?: string): Promise<{ sessionId: string }> {
-      const bot = requireBot(botId)
-      const session = createSessionForBot(bot, title?.trim() || `${bot.name} 的对话`)
-      return { sessionId: session.id }
+    createChat(botId: string, title?: string): Promise<{ sessionId: string }> {
+      return runExclusive(async () => {
+        const bot = requireBot(botId)
+        const session = createSessionForBot(bot, title?.trim() || `${bot.name} 的对话`)
+        return { sessionId: session.id }
+      })
     },
 
     getSoul(botId: string): { content: string; isStarter: boolean } {
@@ -314,7 +362,6 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       writeTextFileAtomic(soulFilePath(ws), content)
     },
 
-    /** 保存已由上层缩放校验后的 PNG 头像字节，并更新档案头像字段 */
     saveAvatarPng(botId: string, pngBytes: Uint8Array): BotProfile {
       const data = readFileData()
       const idx = data.bots.findIndex((b) => b.id === botId)
@@ -337,7 +384,6 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       return { ...updated }
     },
 
-    /** 读取头像 PNG 文件的绝对路径（renderer 不可直接指定路径，防任意文件读取） */
     getAvatarFilePath(botId: string): string | undefined {
       const bot = requireBot(botId)
       if (bot.avatar.kind !== 'image') return undefined
@@ -353,13 +399,17 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       displayName?: string
       feishuBotId?: string
       feishuBotName?: string
+      botProfileId?: string
     }): void {
       if (!input.externalUserId || input.externalUserId === 'unknown') return
       const data = readFileData()
       const nowMs = now()
-      const existingIdx = data.recentRejectedUsers.findIndex(
-        (u) => u.source === input.source && u.externalUserId === input.externalUserId && u.feishuBotId === input.feishuBotId,
-      )
+      const matches = (u: RejectedExternalUser): boolean =>
+        u.source === input.source
+        && u.externalUserId === input.externalUserId
+        && u.feishuBotId === input.feishuBotId
+        && u.botProfileId === input.botProfileId
+      const existingIdx = data.recentRejectedUsers.findIndex(matches)
       let list = [...data.recentRejectedUsers]
       if (existingIdx >= 0) {
         const prev = list[existingIdx]!
@@ -378,6 +428,7 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
           ...(input.displayName ? { displayName: input.displayName } : {}),
           ...(input.feishuBotId ? { feishuBotId: input.feishuBotId } : {}),
           ...(input.feishuBotName ? { feishuBotName: input.feishuBotName } : {}),
+          ...(input.botProfileId ? { botProfileId: input.botProfileId } : {}),
           lastRejectedAt: nowMs,
           rejectCount: 1,
         })
@@ -404,14 +455,16 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
       const members = sanitizeMembers([...bot.members, candidate])
       const updated: BotProfile = { ...bot, members, updatedAt: now() }
       data.bots[idx] = updated
-      data.recentRejectedUsers = data.recentRejectedUsers.filter(
-        (u) => !(u.source === entry.source && u.externalUserId === entry.externalUserId && u.feishuBotId === entry.feishuBotId),
-      )
+      data.recentRejectedUsers = data.recentRejectedUsers.filter((u) => !(
+        u.source === entry.source
+        && u.externalUserId === entry.externalUserId
+        && u.feishuBotId === entry.feishuBotId
+        && u.botProfileId === entry.botProfileId
+      ))
       writeFileData(data)
       return candidate
     },
 
-    /** 记录 Bot 的文件路径与所在目录，供渲染层「在文件夹中显示」使用 */
     getHomePaths(botId: string): { soulPath: string; memoryDir: string; workspaceSlug: string } {
       const bot = requireBot(botId)
       const ws = resolveWorkspaceOrThrow(bot)
@@ -426,14 +479,59 @@ export function createBotProfileManager(deps: BotProfileManagerDeps) {
 
 export type BotProfileManager = ReturnType<typeof createBotProfileManager>
 
-function assertSafeBotWorkspace(ws: BotWorkspacePort): void {
-  if (!ws.botId || !ws.slug.startsWith('bot-')) {
+function assertSafeBotWorkspace(ws: BotWorkspacePort, expectedBotId: string): void {
+  if (!ws.botId || ws.botId !== expectedBotId || !ws.slug.startsWith('bot-')) {
     throw new Error('bot_workspace_unsafe: 工作区不属于当前 Bot 或目录标识不合法')
   }
   const base = basename(resolve(ws.slug))
   if (base !== ws.slug || ws.slug === '..' || ws.slug.includes('/') || ws.slug.includes('\\')) {
     throw new Error('bot_workspace_unsafe: 拒绝删除非预期的目录路径')
   }
+}
+
+function normalizeAvatar(value: unknown): BotAvatar {
+  if (!value || typeof value !== 'object') return { ...AVATAR_PRESET_DEFAULT }
+  const a = value as Partial<BotAvatar>
+  if (a.kind === 'preset' && typeof a.presetId === 'string' && PRESET_IDS.has(a.presetId)) {
+    return { kind: 'preset', presetId: a.presetId as BotAvatar['presetId'] }
+  }
+  if (a.kind === 'initials') {
+    const color = typeof a.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.color) ? a.color : '#5B7C99'
+    return { kind: 'initials', color }
+  }
+  if (a.kind === 'image') return { kind: 'image', imageFile: 'avatar.png' }
+  return { ...AVATAR_PRESET_DEFAULT }
+}
+
+function normalizeStoredBot(value: unknown, nowMs: number): BotProfile | null {
+  if (!value || typeof value !== 'object') return null
+  const b = value as Partial<BotProfile>
+  if (typeof b.id !== 'string' || !b.id || typeof b.name !== 'string' || !b.name) return null
+  if (typeof b.homeWorkspaceId !== 'string' || !b.homeWorkspaceId) return null
+
+  const createdAt = typeof b.createdAt === 'number' && Number.isFinite(b.createdAt) ? b.createdAt : nowMs
+  const updatedAt = typeof b.updatedAt === 'number' && Number.isFinite(b.updatedAt) ? b.updatedAt : createdAt
+  const out: BotProfile = {
+    id: b.id,
+    name: b.name,
+    purpose: typeof b.purpose === 'string' ? b.purpose : '',
+    avatar: normalizeAvatar(b.avatar),
+    paused: b.paused === true,
+    homeWorkspaceId: b.homeWorkspaceId,
+    members: sanitizeMembers(Array.isArray(b.members) ? b.members : []),
+    createdAt,
+    updatedAt,
+  }
+  if (typeof b.homeSessionId === 'string' && b.homeSessionId) out.homeSessionId = b.homeSessionId
+  if (typeof b.channelId === 'string' && b.channelId) out.channelId = b.channelId
+  if (typeof b.modelId === 'string' && b.modelId) out.modelId = b.modelId
+  if (typeof b.reasoningLevel === 'string' && b.reasoningLevel) out.reasoningLevel = b.reasoningLevel
+  if (b.permissionMode && (PROMA_PERMISSION_MODES as readonly string[]).includes(b.permissionMode)) {
+    out.permissionMode = b.permissionMode as PromaPermissionMode
+  }
+  if (typeof b.templateId === 'string' && b.templateId) out.templateId = b.templateId
+  if (typeof b.sidebarOrder === 'number' && Number.isFinite(b.sidebarOrder)) out.sidebarOrder = b.sidebarOrder
+  return out
 }
 
 function sanitizeMembers(members: BotMember[] | undefined): BotMember[] {
@@ -454,12 +552,6 @@ function sanitizeMembers(members: BotMember[] | undefined): BotMember[] {
     })
   }
   return out
-}
-
-function isValidStoredBot(value: unknown): value is BotProfile {
-  if (!value || typeof value !== 'object') return false
-  const b = value as Partial<BotProfile>
-  return typeof b.id === 'string' && typeof b.name === 'string' && typeof b.homeWorkspaceId === 'string'
 }
 
 function isValidRejectedUser(value: unknown): value is RejectedExternalUser {

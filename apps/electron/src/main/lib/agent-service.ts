@@ -569,6 +569,14 @@ export async function stopAgentAndDrain(sessionId: string): Promise<void> {
   await orchestrator.stopAndDrain(sessionId)
 }
 
+/**
+ * 归档等非删除场景停止会话：中止当前运行与 adapter 会话但不写删除墓碑，
+ * 也不写 stoppedBeforeRunSessions（避免后续用户手动恢复会话时首条消息被吞）。
+ */
+export async function stopAgentForArchive(sessionId: string): Promise<void> {
+  await Promise.resolve(orchestrator.stop(sessionId, false))
+}
+
 setHeadlessAgentRunner(runAgentHeadless)
 setAgentStopper(stopAgent)
 

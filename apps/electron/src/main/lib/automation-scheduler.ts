@@ -38,6 +38,7 @@ import { notifyAutomationRunFinished } from './automation-notification-service'
 import { planStartupCatchUps } from './automation-catch-up'
 import { botProfileManager } from './bot-service'
 import {
+  buildAutomationSessionMetaPatch,
   canReuseAutomationSessionForBot,
   resolveAutomationBotRunTarget,
 } from './bot-automation-target'
@@ -232,10 +233,7 @@ export async function runAutomation(
       targetSessionId = reuseSessionId
     } else {
       const created = createAgentSession(automation.name, effectiveChannelId, effectiveWorkspaceId, effectiveModelId)
-      updateAgentSessionMeta(created.id, {
-        sourceAutomationId: automation.id,
-        ...(automation.botId ? { botId: automation.botId } : {}),
-      })
+      updateAgentSessionMeta(created.id, buildAutomationSessionMetaPatch(automation.id, automation.botId))
       targetSessionId = created.id
       setLastSessionId(automation.id, created.id)
     }

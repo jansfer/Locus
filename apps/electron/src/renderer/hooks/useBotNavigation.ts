@@ -10,6 +10,7 @@ import {
   type BotDetailTab,
 } from '@/atoms/bot-atoms'
 import { activeViewAtom } from '@/atoms/active-view'
+import { automationFormAtom } from '@/atoms/automation-atoms'
 import { agentSessionsAtom } from '@/atoms/agent-atoms'
 
 /** Bot 入口与 Home Chat / 主题会话跳转动作集合 */
@@ -24,6 +25,7 @@ export function useBotNavigation(): {
   const setSelectedBotId = useSetAtom(selectedBotIdAtom)
   const setActiveBotTab = useSetAtom(activeBotTabAtom)
   const setActiveView = useSetAtom(activeViewAtom)
+  const setAutomationForm = useSetAtom(automationFormAtom)
   const setAgentSessions = useSetAtom(agentSessionsAtom)
 
   const refreshSessions = useCallback(async (): Promise<void> => {
@@ -56,10 +58,13 @@ export function useBotNavigation(): {
   }, [openBotSessionInWorkspace, setSelectedBotId, t])
 
   const openBotDetail = useCallback((botId: string, tab?: BotDetailTab): void => {
+    const nextTab = tab ?? 'chats'
+    // 非定时标签页进入时清掉遗留的自动化表单草稿，避免遮挡 Bot 设置
+    if (nextTab !== 'schedule') setAutomationForm({ open: false, draft: null })
     setSelectedBotId(botId)
-    if (tab) setActiveBotTab(tab)
+    setActiveBotTab(nextTab)
     setActiveView('bots')
-  }, [setActiveBotTab, setActiveView, setSelectedBotId])
+  }, [setActiveBotTab, setActiveView, setAutomationForm, setSelectedBotId])
 
   const createBotTopicChat = useCallback(async (bot: BotProfile): Promise<void> => {
     try {

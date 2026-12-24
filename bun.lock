@@ -37,7 +37,7 @@
     },
     "apps/electron": {
       "name": "@proma/electron",
-      "version": "0.19.92",
+      "version": "0.19.93",
       "dependencies": {
         "@codemirror/language": "^6.12.4",
         "@codemirror/state": "^6.7.1",
@@ -193,7 +193,7 @@
     },
     "packages/shared": {
       "name": "@proma/shared",
-      "version": "0.1.83",
+      "version": "0.1.84",
       "devDependencies": {
         "typescript": "^5.0.0",
       },

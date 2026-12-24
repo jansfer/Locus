@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
+import type { Automation } from '@proma/shared'
 import {
+  applyAutomationBotFields,
+  buildAutomationSessionMetaPatch,
   canReuseAutomationSessionForBot,
   resolveAutomationBotCreateDefaults,
   resolveAutomationBotRunTarget,
@@ -54,21 +57,44 @@ describe('Automation 绑定 Bot 的运行目标解析', () => {
     })).toEqual({ skip: false, workspaceId: 'ws', channelId: 'ch', modelId: 'm' })
   })
 
-  test('Given 创建绑定 Bot 的 Automation When 未显式指定项目或渠道 Then 自动补齐 Bot 工作区与默认渠道', () => {
+  test('Given 创建或保存绑定 Bot 的 Automation When 传入其他工作区 Then 强制锁定 Bot homeWorkspaceId，普通任务不受影响', () => {
     expect(resolveAutomationBotCreateDefaults(
       { botId: 'p1', workspaceId: undefined, channelId: undefined },
       { homeWorkspaceId: 'ws-bot', channelId: 'ch-bot', paused: false },
     )).toEqual({ botId: 'p1', workspaceId: 'ws-bot', channelId: 'ch-bot' })
 
+    // 即使前端或调用方传了别的 workspaceId，Bot 任务也强制使用 Bot 专属工作区
     expect(resolveAutomationBotCreateDefaults(
       { botId: 'p1', workspaceId: 'ws-custom', channelId: 'ch-custom' },
       { homeWorkspaceId: 'ws-bot', channelId: 'ch-bot', paused: false },
-    )).toEqual({ botId: 'p1', workspaceId: 'ws-custom', channelId: 'ch-custom' })
+    )).toEqual({ botId: 'p1', workspaceId: 'ws-bot', channelId: 'ch-custom' })
 
     expect(resolveAutomationBotCreateDefaults(
       { workspaceId: undefined, channelId: 'ch' },
       undefined,
     )).toEqual({ workspaceId: undefined, channelId: 'ch' })
+  })
+
+  test('Given Automation 切换 botId 或工作区 When applyAutomationBotFields Then botId 改变清空 lastSessionId', () => {
+    const target = {
+      id: 'a1', botId: 'p1', workspaceId: 'ws-bot', lastSessionId: 's-1',
+    } as Automation
+    applyAutomationBotFields(target, { botId: 'p2' })
+    expect(target.botId).toBe('p2')
+    expect(target.lastSessionId).toBeUndefined()
+
+    target.lastSessionId = 's-2'
+    applyAutomationBotFields(target, { botId: 'p2' })
+    expect(target.lastSessionId).toBe('s-2') // 相同 botId 不清空
+
+    applyAutomationBotFields(target, { botId: '' })
+    expect(target.botId).toBeUndefined()
+    expect(target.lastSessionId).toBeUndefined()
+  })
+
+  test('Given 调度器新建 Automation 会话 When 生成元数据补丁 Then Bot 任务带 botId 普通任务不带', () => {
+    expect(buildAutomationSessionMetaPatch('a1', 'p1')).toEqual({ sourceAutomationId: 'a1', botId: 'p1' })
+    expect(buildAutomationSessionMetaPatch('a1')).toEqual({ sourceAutomationId: 'a1' })
   })
 
   test('Given 复用 Automation 上次会话 When 校验 Bot 归属 Then 仅同 Bot 会话可复用', () => {

@@ -23,7 +23,7 @@ import {
 } from './bot-service'
 import { feishuBridgeManager } from './feishu-bridge-manager'
 import { getFeishuBotById } from './feishu-config'
-import { stopAgent } from './agent-service'
+
 
 function broadcastBotsChanged(event: { type: 'created' | 'updated' | 'deleted'; botId: string }): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -56,7 +56,6 @@ function assertNonEmptyString(value: unknown, label: string): void {
 export function registerBotIpcHandlers(): void {
   initBotRuntimeHooks({
     restartOrStopFeishuApp,
-    stopSession: (sessionId) => stopAgent(sessionId),
     onBotsChanged: broadcastBotsChanged,
     onAutomationsChanged: () => {
       for (const win of BrowserWindow.getAllWindows()) {

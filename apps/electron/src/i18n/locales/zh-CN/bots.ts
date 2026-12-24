@@ -70,6 +70,7 @@ export const bots = {
     newAutomation: '新建定时任务',
     empty: '这个 Bot 还没有定时任务。给它排一个定时自动执行的任务，结果会出现在运行会话里。',
     pausedByBot: 'Bot 当前已暂停，即使任务启用也会被跳过。',
+    workspaceLockedHint: 'Bot 定时任务固定在 Bot 专属工作区运行，工作区不可更改。',
     pausedStatus: '已暂停',
     activeStatus: '运行中',
     draftStatus: '未完整配置',

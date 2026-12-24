@@ -9,7 +9,7 @@
 import { copyFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import sharp from 'sharp'
-import type { BotProfile } from '@proma/shared'
+import { resolveNonBotFallbackWorkspaceId, type BotProfile } from '@proma/shared'
 import { getAgentWorkspacePath, getBotsPath, getFeishuBotBindingsPath } from './config-paths'
 import { writeJsonFileAtomic } from './safe-file'
 import { createBotProfileManager } from './bot-profile-manager'
@@ -19,24 +19,31 @@ import {
   createAgentWorkspace,
   deleteAgentWorkspace,
   getAgentWorkspace,
+  listAgentWorkspaces,
   relinkAgentWorkspaceProjectRoot,
+  updateAgentWorkspace,
 } from './agent-workspace-manager'
 import {
   createAgentSession,
-  deleteAgentSession,
   getAgentSessionMeta,
   listAgentSessions,
   updateAgentSessionMeta,
 } from './agent-session-manager'
 import { watchAttachedDirectory } from './workspace-watcher'
+import {
+  deleteSessionsWithStandardCleanup,
+  DELETED_SESSIONS_ONLY_WORKSPACE_ID,
+  releaseDirectoryWatcherIfUnreferenced,
+  removeBridgeBindingsForWorkspaceAndSessions,
+  stopSessionsWithoutTombstone,
+} from './session-cleanup-service'
 import { updateAutomation, listAutomations } from './automation-manager'
 import { getFeishuBotById, getFeishuMultiBotConfig, setFeishuBotProfileBinding } from './feishu-config'
+import { getSettings, updateSettings } from './settings-service'
 
 export interface BotRuntimeHooks {
   /** 绑定关系变化后按最新配置重启或停止对应飞书 Bridge */
   restartOrStopFeishuApp?: (feishuBotId: string) => void
-  /** 删除 Bot 时停止正在运行的会话 */
-  stopSession?: (sessionId: string) => void
   onBotsChanged?: (event: { type: 'created' | 'updated' | 'deleted'; botId: string }) => void
   onAutomationsChanged?: () => void
 }
@@ -65,6 +72,18 @@ function resetFeishuChatBindingsFile(feishuBotId: string): void {
   }
 }
 
+/** 计算不与其他工作区冲突的 Bot 专属工作区显示名 */
+function resolveUniqueBotWorkspaceName(botName: string, excludeWorkspaceId: string): string {
+  const names = new Set(
+    listAgentWorkspaces().filter((w) => w.id !== excludeWorkspaceId).map((w) => w.name),
+  )
+  const base = `${botName}（Bot）`
+  if (!names.has(base)) return base
+  let n = 2
+  while (names.has(`${base} ${n}`)) n += 1
+  return `${base} ${n}`
+}
+
 export const botProfileManager = createBotProfileManager({
   filePath: getBotsPath(),
   workspaceRootResolver: (slug) => getAgentWorkspacePath(slug),
@@ -74,27 +93,40 @@ export const botProfileManager = createBotProfileManager({
       { botId: input.botId, slugOverride: input.slug },
     ),
   getWorkspace: (id) => getAgentWorkspace(id),
-  deleteWorkspace: (id) => deleteAgentWorkspace(id, { allowBotWorkspace: true }),
+  deleteWorkspace: (id) => {
+    const prevRoot = getAgentWorkspace(id)?.projectRootPath
+    deleteAgentWorkspace(id, { allowBotWorkspace: true })
+    // 工作区索引已移除后释放项目目录 watcher；同时清理仍指向该工作区的 IM 绑定
+    removeBridgeBindingsForWorkspaceAndSessions(id, [])
+    if (prevRoot) releaseDirectoryWatcherIfUnreferenced(prevRoot)
+  },
   setWorkspaceProjectRoot: async (id, projectRootPath) => {
+    const prevRoot = getAgentWorkspace(id)?.projectRootPath
     if (projectRootPath) {
       const updated = await relinkAgentWorkspaceProjectRoot(id, projectRootPath)
       if (updated.projectRootPath) watchAttachedDirectory(updated.projectRootPath)
     } else {
       await clearAgentWorkspaceProjectRoot(id)
     }
+    if (prevRoot && prevRoot !== projectRootPath) {
+      releaseDirectoryWatcherIfUnreferenced(prevRoot)
+    }
+  },
+  renameWorkspace: async (workspaceId, botName) => {
+    const nextName = resolveUniqueBotWorkspaceName(botName, workspaceId)
+    await updateAgentWorkspace(workspaceId, { name: nextName })
   },
   getSession: (id) => getAgentSessionMeta(id),
   createSession: (input) =>
     createAgentSession(input.title, input.channelId, input.workspaceId, input.modelId, 'project', 'root', false),
   updateSessionMeta: (id, updates) => updateAgentSessionMeta(id, updates),
   listSessionsByBotId: (botId) => listAgentSessions().filter((s) => s.botId === botId),
-  deleteSessionsInWorkspace: (workspaceId) => {
-    for (const s of listAgentSessions().filter((s) => s.workspaceId === workspaceId)) {
-      runtimeHooks.stopSession?.(s.id)
-      deleteAgentSession(s.id)
-    }
+  stopSessionsByIds: (sessionIds) => stopSessionsWithoutTombstone(sessionIds),
+  deleteSessionsByIds: async (sessionIds) => {
+    await deleteSessionsWithStandardCleanup(sessionIds)
+    removeBridgeBindingsForWorkspaceAndSessions(DELETED_SESSIONS_ONLY_WORKSPACE_ID, sessionIds)
   },
-  cleanupBotReferences: (botId) => {
+  cleanupBotReferences: (botId, homeWorkspaceId) => {
     // 暂停归属该 Bot 的定时任务（保留历史供查看）
     for (const a of listAutomations().filter((a) => a.botId === botId && a.active)) {
       updateAutomation({ id: a.id, active: false })
@@ -109,11 +141,19 @@ export const botProfileManager = createBotProfileManager({
         runtimeHooks.restartOrStopFeishuApp?.(fsBot.id)
       }
     }
+
+    // 若全局默认项目正指向该 Bot 的专属工作区，回退到普通默认项目
+    if (homeWorkspaceId && getSettings().agentWorkspaceId === homeWorkspaceId) {
+      const fallbackId = resolveNonBotFallbackWorkspaceId(
+        listAgentWorkspaces().filter((w) => w.botId !== botId),
+        null,
+      )
+      updateSettings({ agentWorkspaceId: fallbackId ?? undefined })
+    }
     emitBotsChanged('deleted', botId)
   },
 })
 
-/** 供上层编排器（IPC）广播通知的统一入口 */
 export function notifyBotChanged(type: 'created' | 'updated' | 'deleted', botId: string): void {
   emitBotsChanged(type, botId)
 }
@@ -152,9 +192,9 @@ export async function uploadBotAvatar(
   const buf = Buffer.from(dataBase64, 'base64')
   let png: Buffer
   try {
-    png = await sharp(buf).rotate().resize(256, 256, { fit: 'cover' }).png().toBuffer()
+    png = await sharp(buf, { limitInputPixels: 40_000_000 }).rotate().resize(256, 256, { fit: 'cover' }).png().toBuffer()
   } catch {
-    throw new Error('bot_avatar_invalid: 图片解码失败，请选择有效的图片文件')
+    throw new Error('bot_avatar_invalid: 图片解码失败或像素尺寸超限，请选择有效的图片文件')
   }
   const updated = botProfileManager.saveAvatarPng(botId, png)
   emitBotsChanged('updated', botId)

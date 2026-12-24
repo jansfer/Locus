@@ -2,7 +2,9 @@ import * as React from 'react'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { Bot as BotIcon, LayoutGrid, Loader2, Plus, Settings2 } from 'lucide-react'
 import type { BotProfile } from '@proma/shared'
+import { toast } from 'sonner'
 import { useT } from '@/i18n'
+import { translateBotError } from '@/lib/bot-error'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -28,6 +30,7 @@ export function BotsView(): React.ReactElement {
   const [selectedBotId, setSelectedBotId] = useAtom(selectedBotIdAtom)
   const [activeTab, setActiveTab] = useAtom(activeBotTabAtom)
   const setNewBotOpen = useSetAtom(newBotDialogOpenAtom)
+  const setAutomationForm = useSetAtom(automationFormAtom)
   const automationFormOpen = useAtomValue(automationFormAtom).open
   const sessions = useAtomValue(agentSessionsAtom)
   const { openBotHomeChat, openBotDetail } = useBotNavigation()
@@ -99,7 +102,7 @@ export function BotsView(): React.ReactElement {
 
       {/* 右侧主区 */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {automationFormOpen ? (
+        {automationFormOpen && activeTab === 'schedule' ? (
           <AutomationFormView />
         ) : !loaded ? (
           <div className="flex flex-1 items-center justify-center">
@@ -110,7 +113,10 @@ export function BotsView(): React.ReactElement {
             key={selectedBot.id}
             bot={selectedBot}
             activeTab={activeTab}
-            setActiveTab={(tab) => setActiveTab(tab)}
+            setActiveTab={(tab) => {
+              if (tab !== 'schedule') setAutomationForm({ open: false, draft: null })
+              setActiveTab(tab)
+            }}
             sessionsCount={sessions.filter((s) => s.botId === selectedBot.id && !s.archived).length}
           />
         ) : (
@@ -147,7 +153,9 @@ function BotDetail({
     try {
       const updated = await window.electronAPI.updateBot({ id: bot.id, paused: !enabled })
       setBots((prev) => prev.map((b) => (b.id === updated.id ? updated : b)))
-    } catch { /* 由订阅刷新 */ }
+    } catch (err) {
+      toast.error(translateBotError(err, t))
+    }
   }
 
   return (
@@ -234,8 +242,12 @@ function BotsOverview({
         <div className="mb-4 flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
           <BotIcon size={28} />
         </div>
-        <h3 className="text-lg font-semibold">{loaded ? t('bots.emptyTitle') : t('bots.emptyTitle')}</h3>
-        <p className="mt-2 max-w-md text-sm text-muted-foreground leading-relaxed">{t('bots.emptyDesc')}</p>
+        <h3 className="text-lg font-semibold">{t('bots.emptyTitle')}</h3>
+        {loaded ? (
+          <p className="mt-2 max-w-md text-sm text-muted-foreground leading-relaxed">{t('bots.emptyDesc')}</p>
+        ) : (
+          <Loader2 className="mt-3 size-5 animate-spin text-muted-foreground" />
+        )}
         <Button className="mt-6" onClick={onCreate}>
           <Plus size={15} className="mr-1.5" />
           {t('bots.createFirst')}
